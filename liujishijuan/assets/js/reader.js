@@ -1215,6 +1215,379 @@
   scrollEl.addEventListener("scroll", hideDict, { passive: true });
   window.addEventListener("resize", hideDict);
 
+  /* --------------------------------------------------------- 参考答案面板 */
+
+  var ansDrawer = null;
+  var ANS_W_KEY = "cet6:ansWidth";
+  var ANS_W_DEFAULT = 416;
+
+  function ansWidthRange() {
+    var vw = window.innerWidth;
+    return [Math.round(Math.min(288, vw * 0.6)), Math.round(vw * 0.94)];
+  }
+
+  function applyAnsWidth(px, persist) {
+    if (!ansDrawer) return;
+    var r = ansWidthRange();
+    var w = Math.max(r[0], Math.min(r[1], Math.round(px)));
+    ansDrawer.style.setProperty("--ans-w", w + "px");
+    if (persist) {
+      try {
+        localStorage.setItem(ANS_W_KEY, String(w));
+      } catch (err) {}
+    }
+  }
+
+  function bindAnsGrip(grip) {
+    grip.addEventListener("pointerdown", function (e) {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      var startX = e.clientX;
+      var startW = ansDrawer.getBoundingClientRect().width;
+      grip.classList.add("dragging");
+      document.documentElement.classList.add("ans-resizing");
+      try {
+        grip.setPointerCapture(e.pointerId);
+      } catch (err) {}
+
+      function onMove(ev) {
+        applyAnsWidth(startW - (ev.clientX - startX), false);
+      }
+      function onUp(ev) {
+        grip.classList.remove("dragging");
+        document.documentElement.classList.remove("ans-resizing");
+        grip.removeEventListener("pointermove", onMove);
+        grip.removeEventListener("pointerup", onUp);
+        grip.removeEventListener("pointercancel", onUp);
+        try {
+          grip.releasePointerCapture(ev.pointerId);
+        } catch (err) {}
+        applyAnsWidth(ansDrawer.getBoundingClientRect().width, true);
+      }
+      grip.addEventListener("pointermove", onMove);
+      grip.addEventListener("pointerup", onUp);
+      grip.addEventListener("pointercancel", onUp);
+    });
+
+    grip.addEventListener("dblclick", function () {
+      applyAnsWidth(Math.min(ANS_W_DEFAULT, ansWidthRange()[1]), true);
+    });
+  }
+
+  function buildAnswerDrawer() {
+    var wrap = document.createElement("div");
+    wrap.className = "ans-drawer";
+
+    var grip = document.createElement("div");
+    grip.className = "ans-grip";
+    grip.title = "拖动调整宽度，双击恢复默认";
+    wrap.appendChild(grip);
+
+    var head = document.createElement("div");
+    head.className = "ans-head";
+    var title = document.createElement("div");
+    title.textContent = "参考答案";
+    var close = document.createElement("button");
+    close.type = "button";
+    close.className = "icon-btn sm";
+    close.setAttribute("aria-label", "关闭");
+    close.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>';
+    close.addEventListener("click", function (e) {
+      e.stopPropagation();
+      toggleAnswers(false);
+    });
+    head.appendChild(title);
+    head.appendChild(close);
+
+    var body = document.createElement("div");
+    body.className = "ans-body";
+    wrap.appendChild(head);
+    wrap.appendChild(body);
+    document.body.appendChild(wrap);
+
+    bindAnsGrip(grip);
+    var saved = 0;
+    try {
+      saved = parseInt(localStorage.getItem(ANS_W_KEY) || "0", 10) || 0;
+    } catch (err) {}
+    var rng = ansWidthRange();
+    applyAnsWidth(saved ? saved : Math.min(ANS_W_DEFAULT, rng[1]), false);
+    return wrap;
+  }
+
+  /* ---- 听力原文（按需加载 assets/js/listening.js，避免每次开卷都读 500KB） ---- */
+
+  var listenLoading = false;
+  var listenQueue = [];
+
+  function ensureListening(cb) {
+    if (window.CET6_LISTENING) {
+      cb();
+      return;
+    }
+    listenQueue.push(cb);
+    if (listenLoading) return;
+    listenLoading = true;
+    var s = document.createElement("script");
+    s.src = "assets/js/listening.js?v=028c87";
+    s.onload = s.onerror = function () {
+      listenLoading = false;
+      var q = listenQueue.slice();
+      listenQueue = [];
+      q.forEach(function (f) {
+        try {
+          f();
+        } catch (err) {}
+      });
+    };
+    document.head.appendChild(s);
+  }
+
+  function scriptOf(slug) {
+    var d = window.CET6_LISTENING;
+    if (!d) return null;
+    var v = d[slug];
+    var n = 0;
+    while (v && v.borrow && n++ < 6) v = d[v.borrow];
+    return v && v.blocks && v.blocks.length ? v : null;
+  }
+
+  function fmtScript(text) {
+    var esc = text
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;");
+    return esc
+      .split(/\n+/)
+      .map(function (line) {
+        return (
+          "<p>" + line.replace(/\[(\d{1,2})\]/g, '<b class="ans-qn">$1</b>') + "</p>"
+        );
+      })
+      .join("");
+  }
+
+  function renderScript(host) {
+    host.innerHTML = "";
+    var head = document.createElement("div");
+    head.className = "ans-part-title";
+    head.textContent = "听力原文";
+
+    var v = scriptOf(paper.slug);
+    if (!v) {
+      var none = document.createElement("span");
+      none.className = "ans-part-meta";
+      none.textContent = "该考次暂无";
+      head.appendChild(none);
+      host.appendChild(head);
+      return;
+    }
+    host.appendChild(head);
+
+    var tools = document.createElement("div");
+    tools.className = "ans-script-tools";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "ans-mini-btn";
+    btn.textContent = "展开全部";
+    tools.appendChild(btn);
+    host.appendChild(tools);
+
+    var list = document.createElement("div");
+    list.className = "ans-script-list";
+    v.blocks.forEach(function (b) {
+      var item = document.createElement("details");
+      item.className = "ans-script-item";
+      var sm = document.createElement("summary");
+      var t = document.createElement("span");
+      t.textContent = b.title;
+      sm.appendChild(t);
+      if (b.nums && b.nums.length) {
+        var r = document.createElement("i");
+        r.textContent = "第 " + b.nums[0] + "–" + b.nums[b.nums.length - 1] + " 题";
+        sm.appendChild(r);
+      }
+      var bodyEl = document.createElement("div");
+      bodyEl.className = "ans-script-body";
+      bodyEl.innerHTML = fmtScript(b.text || "");
+      item.appendChild(sm);
+      item.appendChild(bodyEl);
+      list.appendChild(item);
+    });
+    host.appendChild(list);
+
+    // 少数老卷（2015 年）来源站只做了部分小节，缺的题号直接说清楚，别让人以为看漏了
+    var covered = {};
+    v.blocks.forEach(function (b) {
+      (b.nums || []).forEach(function (n) {
+        covered[n] = 1;
+      });
+    });
+    var miss = [];
+    for (var i = 1; i <= 25; i++) if (!covered[i]) miss.push(i);
+    if (miss.length) {
+      var ranges = [];
+      var start = miss[0];
+      var prev = miss[0];
+      miss.slice(1).forEach(function (n) {
+        if (n === prev + 1) {
+          prev = n;
+          return;
+        }
+        ranges.push(start === prev ? String(start) : start + "–" + prev);
+        start = prev = n;
+      });
+      ranges.push(start === prev ? String(start) : start + "–" + prev);
+      var tip = document.createElement("div");
+      tip.className = "ans-note";
+      tip.textContent = "第 " + ranges.join("、") + " 题原文暂缺。";
+      host.appendChild(tip);
+    }
+
+    btn.addEventListener("click", function () {
+      var open = btn.textContent === "展开全部";
+      Array.prototype.forEach.call(list.children, function (d) {
+        d.open = open;
+      });
+      btn.textContent = open ? "收起全部" : "展开全部";
+    });
+  }
+
+  function mountScript(host) {
+    host.innerHTML = '<div class="ans-part-meta">正在载入听力原文…</div>';
+    ensureListening(function () {
+      renderScript(host);
+    });
+  }
+
+  function renderAnswers(body, data) {
+    body.innerHTML = "";
+    var scriptHost = null;
+
+    (data.parts || []).forEach(function (part) {
+      var block = document.createElement("div");
+
+      var h = document.createElement("div");
+      h.className = "ans-part-title";
+      h.textContent = part.name;
+
+      var grid = document.createElement("div");
+      grid.className = "ans-grid";
+      Object.keys(part.a).forEach(function (num) {
+        var cell = document.createElement("div");
+        cell.className = "ans-cell";
+        cell.innerHTML = "<span>" + num + "</span><b>" + part.a[num] + "</b>";
+        grid.appendChild(cell);
+      });
+
+      block.appendChild(h);
+      block.appendChild(grid);
+      body.appendChild(block);
+
+      if (!scriptHost && /听力|Listening/i.test(part.name || "")) {
+        scriptHost = document.createElement("div");
+        scriptHost.className = "ans-script";
+        body.appendChild(scriptHost);
+      }
+    });
+
+    if (!scriptHost) {
+      scriptHost = document.createElement("div");
+      scriptHost.className = "ans-script";
+      body.insertBefore(scriptHost, body.firstChild);
+    }
+    if (!(data.parts || []).length) {
+      var tip = document.createElement("div");
+      tip.className = "ans-empty";
+      tip.textContent = "本套暂无客观题答案。";
+      body.insertBefore(tip, body.firstChild);
+    }
+    mountScript(scriptHost);
+
+    if (data.writing) {
+      var wb = document.createElement("div");
+      var wh = document.createElement("div");
+      wh.className = "ans-part-title";
+      wh.textContent = "写作参考范文";
+      var wt = document.createElement("div");
+      wt.className = "ans-text";
+      wt.textContent = data.writing;
+      wb.appendChild(wh);
+      wb.appendChild(wt);
+      body.appendChild(wb);
+    }
+
+    if (data.translation) {
+      var tb = document.createElement("div");
+      var th = document.createElement("div");
+      th.className = "ans-part-title";
+      th.textContent = "翻译参考译文";
+      var tt = document.createElement("div");
+      tt.className = "ans-text";
+      tt.textContent = data.translation;
+      tb.appendChild(th);
+      tb.appendChild(tt);
+      body.appendChild(tb);
+    }
+  }
+
+  function openDrawer(data) {
+    if (!ansDrawer) ansDrawer = buildAnswerDrawer();
+    renderAnswers(ansDrawer.querySelector(".ans-body"), data);
+    ansDrawer.classList.add("open");
+    document.getElementById("bAnswer").classList.add("is-active");
+  }
+
+  function closeDrawer() {
+    if (ansDrawer) ansDrawer.classList.remove("open");
+    document.getElementById("bAnswer").classList.remove("is-active");
+  }
+
+  function toggleAnswers(force) {
+    var data = window.CET6_ANSWERS ? window.CET6_ANSWERS[paper.slug] : null;
+    var isOpen = !!(ansDrawer && ansDrawer.classList.contains("open"));
+    var open = typeof force === "boolean" ? force : !isOpen;
+    if (!open) {
+      closeDrawer();
+      return;
+    }
+    if (data) {
+      openDrawer(data);
+      return;
+    }
+    // 没有客观题答案的卷（2017 年以前），只要还有听力原文，面板照样打开
+    ensureListening(function () {
+      if (!scriptOf(paper.slug)) {
+        toast("该套暂无答案（来源站未收录此考次）");
+        return;
+      }
+      openDrawer({ parts: [], writing: "", translation: "" });
+    });
+  }
+
+  document.getElementById("bAnswer").addEventListener("click", function (e) {
+    e.stopPropagation();
+    toggleAnswers();
+  });
+
+  document.addEventListener("click", function (e) {
+    if (!ansDrawer || !ansDrawer.classList.contains("open")) return;
+    if (ansDrawer.contains(e.target)) return;
+    // 点工具栏上的其它按钮（换主题、全屏等）不该把面板关掉
+    if (e.target.closest && e.target.closest(".reader-toolbar")) return;
+    toggleAnswers(false);
+  });
+
+  document.addEventListener("keydown", function (e) {
+    if (e.key === "Escape" && ansDrawer && ansDrawer.classList.contains("open")) toggleAnswers(false);
+  });
+
+  window.addEventListener("resize", function () {
+    if (!ansDrawer) return;
+    applyAnsWidth(ansDrawer.getBoundingClientRect().width, false);
+  });
+
   /* ------------------------------------------------------------- 初始化 */
 
   bindTips();
