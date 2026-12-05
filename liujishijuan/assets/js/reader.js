@@ -555,6 +555,7 @@
       var top =
         page.wrap.offsetTop + page.wrap.offsetHeight * ratio - 72;
       scrollEl.scrollTo({ top: Math.max(0, top), behavior: "auto" });
+      placeAudioBar();
     });
   }
 
@@ -564,6 +565,72 @@
   document.getElementById("zoomOut").addEventListener("click", function () {
     setZoom(state.zoom - STEP);
   });
+
+  /* ---------------------------------------------------------- 页面位置 */
+
+  /* 宽屏上试卷居中会剩两大块空白，而答案面板又占着右侧，所以给一个
+     居中 / 靠左 / 靠右 的切换：靠左时右边整块留给面板和批注，读起来更顺。
+     选择记在本地，下次打开还是这个位置。 */
+  var ALIGN_KEY = "cet6:pageAlign";
+  var ALIGN_MODES = ["center", "left", "right"];
+  var ALIGN_TEXT = { center: "居中", left: "靠左", right: "靠右" };
+  var alignBtn = document.getElementById("bAlign");
+  var alignMode = "center";
+
+  function applyAlign(mode, persist) {
+    alignMode = ALIGN_MODES.indexOf(mode) >= 0 ? mode : "center";
+    pagesEl.classList.toggle("align-left", alignMode === "left");
+    pagesEl.classList.toggle("align-right", alignMode === "right");
+    // 靠左时试卷占了左下角，播放器位置由 CSS 按这个标记挪走
+    document.body.setAttribute("data-page-align", alignMode);
+    alignBtn.setAttribute("data-tip", "页面位置：" + ALIGN_TEXT[alignMode] + "（点击切换）");
+    alignBtn.classList.toggle("is-active", alignMode !== "center");
+    if (persist) {
+      try {
+        localStorage.setItem(ALIGN_KEY, alignMode);
+      } catch (e) {}
+    }
+    placeAudioBar();
+    hideHover();
+  }
+
+  var savedAlign = null;
+  try {
+    savedAlign = localStorage.getItem(ALIGN_KEY);
+  } catch (e) {}
+  applyAlign(savedAlign || "center", false);
+
+  alignBtn.addEventListener("click", function () {
+    var next = ALIGN_MODES[(ALIGN_MODES.indexOf(alignMode) + 1) % ALIGN_MODES.length];
+    applyAlign(next, true);
+    toast("页面位置：" + ALIGN_TEXT[next]);
+  });
+
+  /* 靠左时左下角就是正文了，把播放器放进试卷右边那段空隙里；
+     空隙不够（窗口窄、放大很多）就退回底部居中，并且始终不钻到答案面板底下 */
+  function placeAudioBar() {
+    if (!audioBar) return;
+    if (alignMode !== "left" || !audioBar.classList.contains("show")) {
+      audioBar.style.left = "";
+      audioBar.style.transform = "";
+      return;
+    }
+    var barW = audioBar.getBoundingClientRect().width;
+    if (!barW) return;
+    var vw = window.innerWidth;
+    var pad = 24;
+    var limit = vw - pad;
+    if (ansDrawer && ansDrawer.classList.contains("open")) {
+      limit = Math.min(limit, Math.round(ansDrawer.getBoundingClientRect().left) - pad);
+    }
+    var page = pagesEl.querySelector(".pdf-page");
+    var pageRight = page ? page.getBoundingClientRect().right : pad;
+    var room = limit - (pageRight + pad);
+    var left = room >= barW ? pageRight + pad + (room - barW) / 2 : vw / 2 - barW / 2;
+    left = Math.max(pad, Math.min(left, limit - barW));
+    audioBar.style.left = Math.round(left) + "px";
+    audioBar.style.transform = "none";
+  }
 
   /* ------------------------------------------------------------ 页码导航 */
 
@@ -777,6 +844,7 @@
 
   document.getElementById("bAudio").addEventListener("click", function () {
     var show = audioBar.classList.toggle("show");
+    placeAudioBar();
     if (!show) {
       audioEl.pause();
       return;
@@ -1232,69 +1300,50 @@
     return { word: word, rect: rect };
   }
 
-  /* 鼠标划过就先框出光标下的那个词：面板里的英文没有可点的外观，
-     不先框一下，点下去之前根本不知道会查哪个词。框只是覆盖层，不接收事件。 */
-  var hoverBox = null;
-  var hoverFrame = 0;
-  var hoverKey = "";
-  var hoverDragging = false;
-
-  function ensureHoverBox() {
-    if (!hoverBox) {
-      hoverBox = document.createElement("div");
-      hoverBox.className = "word-hover";
-      document.body.appendChild(hoverBox);
-    }
-    return hoverBox;
-  }
-
-  function hideHover() {
-    hoverKey = "";
-    if (hoverBox) hoverBox.classList.remove("show");
-  }
-
-  function showHover(rect, key) {
-    if (key === hoverKey) return;
-    hoverKey = key;
-    var box = ensureHoverBox();
-    box.style.left = Math.round(rect.left - 2) + "px";
-    box.style.top = Math.round(rect.top - 2) + "px";
-    box.style.width = Math.round(rect.width + 4) + "px";
-    box.style.height = Math.round(rect.height + 4) + "px";
-    box.classList.add("show");
-  }
-
+  /* 答案面板里的英文没有可点的外观，鼠标划过先用同一个黄色方框标出光标下的词。
+     方框本身由上面的 ensureHoverBox / paintHover 负责，PDF 文本层与面板共用一套。 */
   function bindAnswerLookup(body) {
-    /* 悬停高亮。pointermove 触发很密，用 requestAnimationFrame 压到每帧最多算一次 */
+    var frame = 0;
+    var dragging = false;
+
+    /* pointermove 触发很密，用 requestAnimationFrame 压到每帧最多算一次 */
     body.addEventListener("pointermove", function (ev) {
-      if (ev.pointerType === "touch") return;
-      if (hoverDragging) return;
+      if (ev.pointerType === "touch" || dragging) return;
       var x = ev.clientX;
       var y = ev.clientY;
       var el = ev.target;
-      if (hoverFrame) return;
-      hoverFrame = requestAnimationFrame(function () {
-        hoverFrame = 0;
+      if (frame) return;
+      frame = requestAnimationFrame(function () {
+        frame = 0;
         var hit = el && el.closest ? el.closest(".ans-text, .ans-script-body, .ans-word") : null;
-        if (!hit) return hideHover();
+        if (!hit) return hideHoverBox();
         // 正在拖选文字时不要跟着框来框去
         var sel = window.getSelection();
-        if (sel && !sel.isCollapsed && String(sel).trim()) return hideHover();
+        if (sel && !sel.isCollapsed && String(sel).trim()) return hideHoverBox();
+
+        var rect = null;
         if (el.closest(".ans-word")) {
-          var cr = el.getBoundingClientRect();
-          if (cr && cr.width) showHover(cr, "chip:" + Math.round(cr.left) + "," + Math.round(cr.top));
-          return;
+          rect = el.getBoundingClientRect();
+        } else {
+          var found = wordAtCaret(x, y);
+          rect = found && found.rect;
         }
-        var found = wordAtCaret(x, y);
-        if (!found) return hideHover();
-        showHover(found.rect, found.word + ":" + Math.round(found.rect.left) + "," + Math.round(found.rect.top));
+        if (!rect || !rect.width) return hideHoverBox();
+
+        var key = "ans@" + Math.round(rect.left) + "," + Math.round(rect.top) + "," + Math.round(rect.width);
+        if (key === hoverKey) return;
+        hoverKey = key;
+        paintHover({ rect: rect });
       });
     });
     body.addEventListener("pointerdown", function () {
-      hoverDragging = true;
-      hideHover();
+      dragging = true;
+      hideHoverBox();
     });
-    body.addEventListener("pointerleave", hideHover);
+    document.addEventListener("pointerup", function () {
+      dragging = false;
+    });
+    body.addEventListener("pointerleave", hideHoverBox);
     body.addEventListener("scroll", function () {
       hideHover();
       hideDict();
@@ -1324,11 +1373,6 @@
       });
     });
   }
-
-  // 松开鼠标（哪怕在面板外松开）要恢复悬停高亮
-  document.addEventListener("pointerup", function () {
-    hoverDragging = false;
-  });
 
   pagesEl.addEventListener("click", function (e) {
     if (state.tool !== "pointer") return;
@@ -1402,6 +1446,7 @@
         localStorage.setItem(ANS_W_KEY, String(w));
       } catch (err) {}
     }
+    placeAudioBar();
   }
 
   function bindAnsGrip(grip) {
@@ -1732,12 +1777,14 @@
     renderAnswers(ansDrawer.querySelector(".ans-body"), data);
     ansDrawer.classList.add("open");
     document.getElementById("bAnswer").classList.add("is-active");
+    placeAudioBar();
   }
 
   function closeDrawer() {
     if (ansDrawer) ansDrawer.classList.remove("open");
     document.getElementById("bAnswer").classList.remove("is-active");
     hideHover();
+    placeAudioBar();
   }
 
   function toggleAnswers(force) {
@@ -1782,6 +1829,7 @@
   });
 
   window.addEventListener("resize", function () {
+    placeAudioBar();
     if (!ansDrawer) return;
     applyAnsWidth(ansDrawer.getBoundingClientRect().width, false);
   });

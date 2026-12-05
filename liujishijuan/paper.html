@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>试卷阅读 | 在线真题</title>
-    <link rel="stylesheet" href="assets/css/app.css?v=20261205b" />
+    <link rel="stylesheet" href="assets/css/app.css?v=20261205g" />
     <script>
       (function () {
         try {
@@ -84,6 +84,11 @@
 
           <!-- 右：功能 -->
           <div class="toolbar-right">
+            <button class="tool-btn" id="bAlign" type="button" data-tip="页面位置：居中（点击切换）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="3" y1="6" x2="15" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="13" y2="18" />
+              </svg>
+            </button>
             <button class="tool-btn" id="bOutline" type="button" data-tip="页面目录">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M12 7v14" /><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z" />
@@ -145,7 +150,7 @@
         </button>
       </div>
 
-      <div class="audio-bar" id="audioBar" style="position: fixed; left: 1.5rem; bottom: 1.5rem; z-index: 50">
+      <div class="audio-bar" id="audioBar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 0.875rem; height: 0.875rem; flex: none">
           <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" />
         </svg>
@@ -161,6 +166,6 @@
     <script src="assets/js/word-bank.js?v=20261205a"></script>
     <script src="assets/vendor/pdf.min.js"></script>
     <script src="assets/vendor/hls.min.js"></script>
-    <script src="assets/js/reader.js?v=04141c"></script>
+    <script src="assets/js/reader.js?v=91c7b1"></script>
   </body>
 </html>

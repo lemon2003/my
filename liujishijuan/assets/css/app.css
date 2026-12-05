@@ -1043,6 +1043,23 @@ img {
   gap: 1rem;
 }
 
+/* 页面位置：靠左 / 靠右（默认居中）。宽屏上把试卷挪到一侧，另一侧留白 */
+.pages.align-left,
+.pages.align-right {
+  padding-left: 1.5rem;
+  padding-right: 1.5rem;
+  /* 放大到超出容器时，让溢出方向固定为右/左，滚动条才追得到内容 */
+  min-width: min-content;
+}
+
+.pages.align-left {
+  align-items: flex-start;
+}
+
+.pages.align-right {
+  align-items: flex-end;
+}
+
 .pdf-page {
   position: relative;
   background: #fff;
@@ -1098,14 +1115,16 @@ img {
 }
 
 /* ---------------- 悬停高亮：标出鼠标下的那个单词 ---------------- */
+/* PDF 文本层和答案面板共用这一个方框。用浅黄底 + 琥珀描边，
+   白底、深底上都够醒目；z-index 必须在答案面板（70）之上、词典卡（90）之下 */
 
 .word-hover {
   position: fixed;
-  z-index: 60;
+  z-index: 80;
   pointer-events: none;
   border-radius: 3px;
-  background: rgb(250 204 21 / 0.28);
-  box-shadow: 0 0 0 1.5px rgb(234 179 8 / 0.95), 0 1px 8px rgb(250 204 21 / 0.4);
+  background: rgb(255 216 26 / 0.42);
+  box-shadow: 0 0 0 1.5px rgb(234 179 8 / 0.98), 0 1px 8px rgb(250 204 21 / 0.45);
   opacity: 0;
   transition: opacity 0.1s ease;
   will-change: left, top, width, height;
@@ -1113,6 +1132,11 @@ img {
 
 .word-hover.show {
   opacity: 1;
+}
+
+.dark .word-hover {
+  background: rgb(250 204 21 / 0.32);
+  box-shadow: 0 0 0 1.5px rgb(250 204 21 / 0.95), 0 1px 8px rgb(250 204 21 / 0.35);
 }
 
 /* ---------------------------------- 点词卡片 --------------------------------- */
@@ -1291,6 +1315,10 @@ img {
 }
 
 .audio-bar {
+  position: fixed;
+  left: 1.5rem;
+  bottom: 1.5rem;
+  z-index: 50;
   display: none;
   align-items: center;
   gap: 0.5rem;
@@ -1300,6 +1328,12 @@ img {
   background-color: hsl(var(--background));
   font-size: 0.75rem;
   color: hsl(var(--muted-foreground));
+}
+
+/* 页面靠左时左下角就是正文，播放器改由脚本按实际空隙定位（见 placeAudioBar），
+   这里只把它抬到页码条上方 */
+body[data-page-align="left"] .audio-bar {
+  bottom: 4.25rem;
 }
 
 .audio-bar.show {
@@ -1455,23 +1489,6 @@ img {
 
 .ans-cell-cloze .ans-word:hover {
   border-color: hsl(var(--foreground) / 0.5);
-}
-
-/* 悬停时框住光标下的词（只是视觉覆盖层，不接收事件） */
-.word-hover {
-  position: fixed;
-  z-index: 88;
-  border: 1px solid hsl(var(--foreground) / 0.55);
-  border-radius: 4px;
-  background-color: hsl(var(--foreground) / 0.07);
-  box-shadow: 0 0 0 1px hsl(var(--background) / 0.7);
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.09s ease;
-}
-
-.word-hover.show {
-  opacity: 1;
 }
 
 .ans-text {
