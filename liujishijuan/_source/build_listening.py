@@ -20,7 +20,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.join(HERE, "listening")
 ROOT = os.path.dirname(HERE)
 TEMP = os.path.join(os.environ.get("TEMP", "/tmp"))
-PDF_TEXT = os.path.join(TEMP, "pdftext2.json")
+# PDF 文本缓存在项目内（早先落在系统临时目录，机器重开就没了）
+PDF_TEXT = os.path.join(HERE, "pdftext.json")
+if not os.path.exists(PDF_TEXT):
+    for _c in (os.path.join(TEMP, "pdftext2.json"), "/tmp/pdftext2.json"):
+        if os.path.exists(_c):
+            PDF_TEXT = _c
+            break
 OUT_JS = os.path.join(ROOT, "assets", "js", "listening.js")
 
 # 原文里小节标题 -> 面板上的分组名

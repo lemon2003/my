@@ -359,7 +359,14 @@
 
   var docPromise = IS_FILE
     ? loadLocalPdf(paper.slug)
-    : pdfjsLib.getDocument({ url: paper.pdf, isEvalSupported: false }).promise;
+    : pdfjsLib.getDocument({ url: paper.pdf, isEvalSupported: false }).promise.catch(function (err) {
+        // 有些宿主环境（如编辑器的内置预览面板）只放行脚本/样式/音频这类文本或媒体资源，
+        // PDF 会被 404/403 挡掉。此时退回 base64 资源，与 file:// 下的读取方式一致，
+        // 保证双击、本地 http、受限沙箱三种场景都能打开试卷。
+        console.warn("[pdf] 直连失败，改用 base64 资源：", err && err.message);
+        statusText.textContent = "正在读取本地试卷…";
+        return loadLocalPdf(paper.slug);
+      });
 
   docPromise
     .then(function (pdf) {
@@ -793,6 +800,31 @@
     tryLocalAudio(0);
   });
 
+  /* 空格键播放/暂停。
+     注意不能因为焦点落在按钮上就放行：点完「听力」按钮焦点仍停在它上面，
+     浏览器会把空格当成「再按一次按钮」，直接把音频条关掉。所以只要音频条
+     开着就一律接管，并把焦点从按钮上摘掉，避免同一下空格触发两次。
+     文本输入框、可编辑区域不接管，否则打不出空格。 */
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== " " && e.code !== "Space") return;
+    if (e.ctrlKey || e.altKey || e.metaKey) return;
+    var t = e.target;
+    var tag = t && t.tagName ? t.tagName : "";
+    if (tag === "INPUT" || tag === "TEXTAREA") return;
+    if (t && t.isContentEditable) return;
+    // 焦点在播放器自身（原生控件的空格本来就能暂停）时不重复处理
+    if (t === audioEl || (audioEl.contains && audioEl.contains(t))) return;
+    if (!audioBar.classList.contains("show")) return;
+    if (!audioEl.currentSrc && !audioEl.getAttribute("src")) return;
+
+    e.preventDefault();
+    if (e.repeat) return;
+    var act = document.activeElement;
+    if (act && act !== document.body && act !== audioEl && typeof act.blur === "function") act.blur();
+    if (audioEl.paused) audioEl.play().catch(function () {});
+    else audioEl.pause();
+  });
+
   /* ------------------------------------------------------------ 下载/全屏 */
 
   document.getElementById("bDownload").addEventListener("click", function () {
@@ -1164,6 +1196,140 @@
     placeCard(rect, cx, cy);
   }
 
+  /* 答案面板里的普通 HTML 文本（范文、译文、听力原文）没有 PDF 文本层，
+     改用 caretRangeFromPoint 拿到光标所在的文本节点，再向两侧扩成单词 */
+  function wordAtCaret(x, y) {
+    var range = null;
+    if (document.caretRangeFromPoint) {
+      range = document.caretRangeFromPoint(x, y);
+    } else if (document.caretPositionFromPoint) {
+      var pos = document.caretPositionFromPoint(x, y);
+      if (pos && pos.offsetNode) {
+        range = document.createRange();
+        range.setStart(pos.offsetNode, pos.offset);
+        range.collapse(true);
+      }
+    }
+    if (!range || !range.startContainer) return null;
+    var node = range.startContainer;
+    if (node.nodeType !== 3) return null;
+    var text = node.nodeValue || "";
+    var off = range.startOffset;
+    var isWordChar = function (ch) {
+      return /[A-Za-z'\-]/.test(ch);
+    };
+    var s = off;
+    var t = off;
+    while (s > 0 && isWordChar(text.charAt(s - 1))) s--;
+    while (t < text.length && isWordChar(text.charAt(t))) t++;
+    var word = text.slice(s, t).replace(/^[-']+|[-']+$/g, "");
+    if (word.length < 2 || !/[A-Za-z]/.test(word)) return null;
+    var r = document.createRange();
+    r.setStart(node, s);
+    r.setEnd(node, t);
+    var rect = r.getBoundingClientRect();
+    if (!rect || !rect.width) return null;
+    return { word: word, rect: rect };
+  }
+
+  /* 鼠标划过就先框出光标下的那个词：面板里的英文没有可点的外观，
+     不先框一下，点下去之前根本不知道会查哪个词。框只是覆盖层，不接收事件。 */
+  var hoverBox = null;
+  var hoverFrame = 0;
+  var hoverKey = "";
+  var hoverDragging = false;
+
+  function ensureHoverBox() {
+    if (!hoverBox) {
+      hoverBox = document.createElement("div");
+      hoverBox.className = "word-hover";
+      document.body.appendChild(hoverBox);
+    }
+    return hoverBox;
+  }
+
+  function hideHover() {
+    hoverKey = "";
+    if (hoverBox) hoverBox.classList.remove("show");
+  }
+
+  function showHover(rect, key) {
+    if (key === hoverKey) return;
+    hoverKey = key;
+    var box = ensureHoverBox();
+    box.style.left = Math.round(rect.left - 2) + "px";
+    box.style.top = Math.round(rect.top - 2) + "px";
+    box.style.width = Math.round(rect.width + 4) + "px";
+    box.style.height = Math.round(rect.height + 4) + "px";
+    box.classList.add("show");
+  }
+
+  function bindAnswerLookup(body) {
+    /* 悬停高亮。pointermove 触发很密，用 requestAnimationFrame 压到每帧最多算一次 */
+    body.addEventListener("pointermove", function (ev) {
+      if (ev.pointerType === "touch") return;
+      if (hoverDragging) return;
+      var x = ev.clientX;
+      var y = ev.clientY;
+      var el = ev.target;
+      if (hoverFrame) return;
+      hoverFrame = requestAnimationFrame(function () {
+        hoverFrame = 0;
+        var hit = el && el.closest ? el.closest(".ans-text, .ans-script-body, .ans-word") : null;
+        if (!hit) return hideHover();
+        // 正在拖选文字时不要跟着框来框去
+        var sel = window.getSelection();
+        if (sel && !sel.isCollapsed && String(sel).trim()) return hideHover();
+        if (el.closest(".ans-word")) {
+          var cr = el.getBoundingClientRect();
+          if (cr && cr.width) showHover(cr, "chip:" + Math.round(cr.left) + "," + Math.round(cr.top));
+          return;
+        }
+        var found = wordAtCaret(x, y);
+        if (!found) return hideHover();
+        showHover(found.rect, found.word + ":" + Math.round(found.rect.left) + "," + Math.round(found.rect.top));
+      });
+    });
+    body.addEventListener("pointerdown", function () {
+      hoverDragging = true;
+      hideHover();
+    });
+    body.addEventListener("pointerleave", hideHover);
+    body.addEventListener("scroll", function () {
+      hideHover();
+      hideDict();
+    }, { passive: true });
+
+    body.addEventListener("click", function (e) {
+      var hit = e.target.closest ? e.target.closest(".ans-text, .ans-script-body, .ans-word") : null;
+      if (!hit) return;
+      if (e.target.closest("button, summary")) return;
+      var sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().trim()) return;
+      var found = wordAtCaret(e.clientX, e.clientY);
+      if (!found) return;
+      e.stopPropagation();
+      if (dictLoaded) {
+        showDict(found.word, found.rect, e.clientX, e.clientY);
+        return;
+      }
+      showDictLoading(found.word, found.rect, e.clientX, e.clientY);
+      loadDict().then(function (ok) {
+        if (!ok) {
+          toast("词典资源缺失，无法查询");
+          hideDict();
+          return;
+        }
+        showDict(found.word, found.rect, e.clientX, e.clientY);
+      });
+    });
+  }
+
+  // 松开鼠标（哪怕在面板外松开）要恢复悬停高亮
+  document.addEventListener("pointerup", function () {
+    hoverDragging = false;
+  });
+
   pagesEl.addEventListener("click", function (e) {
     if (state.tool !== "pointer") return;
     var hitLayer = e.target && e.target.closest ? e.target.closest(".text-layer") : null;
@@ -1307,6 +1473,7 @@
     document.body.appendChild(wrap);
 
     bindAnsGrip(grip);
+    bindAnswerLookup(body);
     var saved = 0;
     try {
       saved = parseInt(localStorage.getItem(ANS_W_KEY) || "0", 10) || 0;
@@ -1461,6 +1628,16 @@
     });
   }
 
+  /* 选词填空的答案在原卷里只是字母（26 J），字母指向 15 个词里的一个。
+     词库由 _source/build_word_bank.py 从 PDF 文本解析出来（word-bank.js），
+     有词库就把具体单词一起框出来，没有就仍然只显示字母。 */
+  function clozeBank(part) {
+    if (!/选词/.test(part.name || "")) return null;
+    var all = window.CET6_WORD_BANK;
+    var b = all && all[paper.slug];
+    return b && typeof b === "object" ? b : null;
+  }
+
   function renderAnswers(body, data) {
     body.innerHTML = "";
     var scriptHost = null;
@@ -1472,12 +1649,30 @@
       h.className = "ans-part-title";
       h.textContent = part.name;
 
+      var bank = clozeBank(part);
       var grid = document.createElement("div");
-      grid.className = "ans-grid";
+      grid.className = bank ? "ans-grid is-cloze" : "ans-grid";
       Object.keys(part.a).forEach(function (num) {
+        var letter = String(part.a[num]);
+        var word = bank ? bank[letter] : null;
+
         var cell = document.createElement("div");
         cell.className = "ans-cell";
-        cell.innerHTML = "<span>" + num + "</span><b>" + part.a[num] + "</b>";
+
+        var n = document.createElement("span");
+        n.textContent = num;
+        var b = document.createElement("b");
+        b.textContent = letter;
+        cell.appendChild(n);
+        cell.appendChild(b);
+
+        if (word) {
+          cell.className += " ans-cell-cloze";
+          var w = document.createElement("i");
+          w.className = "ans-word";
+          w.textContent = word;
+          cell.appendChild(w);
+        }
         grid.appendChild(cell);
       });
 
@@ -1542,6 +1737,7 @@
   function closeDrawer() {
     if (ansDrawer) ansDrawer.classList.remove("open");
     document.getElementById("bAnswer").classList.remove("is-active");
+    hideHover();
   }
 
   function toggleAnswers(force) {
@@ -1574,6 +1770,8 @@
   document.addEventListener("click", function (e) {
     if (!ansDrawer || !ansDrawer.classList.contains("open")) return;
     if (ansDrawer.contains(e.target)) return;
+    // 词典卡片是浮在面板上的独立元素，点它不该把整个面板关掉
+    if (dictCard && dictCard.contains(e.target)) return;
     // 点工具栏上的其它按钮（换主题、全屏等）不该把面板关掉
     if (e.target.closest && e.target.closest(".reader-toolbar")) return;
     toggleAnswers(false);

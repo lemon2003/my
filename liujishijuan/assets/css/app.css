@@ -1423,6 +1423,57 @@ img {
   color: hsl(var(--card-foreground));
 }
 
+/* 选词填空：字母后面跟出被选中的那个词，用方框圈起来 */
+.ans-grid.is-cloze {
+  grid-template-columns: repeat(auto-fill, minmax(11.5rem, 1fr));
+}
+
+.ans-cell-cloze {
+  justify-content: flex-start;
+  gap: 0.3rem;
+  padding-left: 0.45rem;
+}
+
+.ans-cell-cloze .ans-word {
+  margin-left: 0.15rem;
+  padding: 0.0625rem 0.4rem;
+  border: 1px solid hsl(var(--foreground) / 0.28);
+  border-radius: 0.3rem;
+  background-color: hsl(var(--muted));
+  color: hsl(var(--card-foreground));
+  font-style: normal;
+  font-size: 0.6875rem;
+  line-height: 1.5;
+  letter-spacing: 0.01em;
+  max-width: 8.4rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.ans-cell-cloze .ans-word:hover {
+  border-color: hsl(var(--foreground) / 0.5);
+}
+
+/* 悬停时框住光标下的词（只是视觉覆盖层，不接收事件） */
+.word-hover {
+  position: fixed;
+  z-index: 88;
+  border: 1px solid hsl(var(--foreground) / 0.55);
+  border-radius: 4px;
+  background-color: hsl(var(--foreground) / 0.07);
+  box-shadow: 0 0 0 1px hsl(var(--background) / 0.7);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 0.09s ease;
+}
+
+.word-hover.show {
+  opacity: 1;
+}
+
 .ans-text {
   margin-top: 0.5rem;
   padding: 0.625rem 0.75rem;
