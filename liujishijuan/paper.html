@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>试卷阅读 | 在线真题</title>
-    <link rel="stylesheet" href="assets/css/app.css?v=20261205g" />
+    <link rel="stylesheet" href="assets/css/app.css?v=20261206c" />
     <script>
       (function () {
         try {
@@ -150,11 +150,32 @@
         </button>
       </div>
 
-      <div class="audio-bar" id="audioBar">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="width: 0.875rem; height: 0.875rem; flex: none">
-          <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" />
-        </svg>
-        <audio id="audio" controls preload="none"></audio>
+      <!-- 听力播放器：竖向胶囊，可拖到任意位置；双击顶部耳机把手复位到左侧居中 -->
+      <div class="audio-bar" id="audioBar" role="group" aria-label="听力播放器">
+        <div class="ab-grip" id="abGrip" title="按住拖动；双击复位">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3" />
+          </svg>
+        </div>
+        <button class="ab-btn ab-play" id="abPlay" type="button" aria-label="播放">
+          <svg class="ab-ico ab-ico-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M8 5.5v13a1 1 0 0 0 1.53.85l10-6.5a1 1 0 0 0 0-1.7l-10-6.5A1 1 0 0 0 8 5.5z" />
+          </svg>
+          <svg class="ab-ico ab-ico-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <rect x="7" y="5" width="3.5" height="14" rx="1.2" />
+            <rect x="13.5" y="5" width="3.5" height="14" rx="1.2" />
+          </svg>
+        </button>
+        <div class="ab-seek" id="abSeek" role="slider" aria-label="播放进度" tabindex="0">
+          <div class="ab-seek-track"><div class="ab-seek-fill" id="abSeekFill"></div></div>
+          <div class="ab-seek-thumb" id="abSeekThumb"></div>
+        </div>
+        <div class="ab-time">
+          <span class="ab-time-cur" id="abTimeCur">0:00</span>
+          <span class="ab-time-total" id="abTimeTotal">--:--</span>
+        </div>
+        <button class="ab-btn ab-speed" id="abSpeed" type="button" title="倍速播放">1×</button>
+        <audio id="audio" preload="none"></audio>
       </div>
     </div>
 
@@ -166,6 +187,6 @@
     <script src="assets/js/word-bank.js?v=20261205a"></script>
     <script src="assets/vendor/pdf.min.js"></script>
     <script src="assets/vendor/hls.min.js"></script>
-    <script src="assets/js/reader.js?v=91c7b1"></script>
+    <script src="assets/js/reader.js?v=20261206b"></script>
   </body>
 </html>

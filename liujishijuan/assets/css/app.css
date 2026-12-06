@@ -1314,35 +1314,189 @@ img {
   display: flex;
 }
 
+/* 听力播放器：竖向胶囊，可自由拖动（位置由脚本写入内联 left/top）。
+   宽度只占 58px，平时半透明、鼠标移上去或播放中才变实，尽量不压正文。 */
 .audio-bar {
   position: fixed;
-  left: 1.5rem;
-  bottom: 1.5rem;
+  left: 1rem;
+  top: 40%;
   z-index: 50;
   display: none;
+  flex-direction: column;
   align-items: center;
-  gap: 0.5rem;
-  padding: 0.25rem 0.5rem;
-  border-radius: 0.5rem;
+  gap: 0.35rem;
+  width: 58px;
+  padding: 0.45rem 0 0.55rem;
+  border-radius: 1.15rem;
   border: 1px solid hsl(var(--border));
-  background-color: hsl(var(--background));
-  font-size: 0.75rem;
+  background-color: hsl(var(--background) / 0.94);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 8px 24px hsl(var(--foreground) / 0.12);
   color: hsl(var(--muted-foreground));
-}
-
-/* 页面靠左时左下角就是正文，播放器改由脚本按实际空隙定位（见 placeAudioBar），
-   这里只把它抬到页码条上方 */
-body[data-page-align="left"] .audio-bar {
-  bottom: 4.25rem;
+  font-size: 0.625rem;
+  opacity: 0.6;
+  transition: opacity 0.15s ease, box-shadow 0.15s ease;
+  -webkit-user-select: none;
+  user-select: none;
+  touch-action: none;
 }
 
 .audio-bar.show {
   display: flex;
 }
 
+.audio-bar:hover,
+.audio-bar.dragging,
+.audio-bar.playing {
+  opacity: 1;
+}
+
+.audio-bar.dragging {
+  cursor: grabbing;
+  box-shadow: 0 16px 34px hsl(var(--foreground) / 0.22);
+}
+
+/* 原生 audio 只当播放引擎用，界面由自绘控件承担 */
 .audio-bar audio {
-  height: 28px;
-  max-width: 220px;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ab-grip {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  padding-bottom: 0.1rem;
+  cursor: grab;
+}
+
+.ab-grip svg {
+  width: 0.85rem;
+  height: 0.85rem;
+}
+
+.ab-btn {
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.ab-btn:hover {
+  background-color: hsl(var(--foreground) / 0.06);
+}
+
+.ab-play {
+  width: 34px;
+  height: 34px;
+  background-color: hsl(var(--primary));
+  color: hsl(var(--primary-foreground));
+}
+
+.ab-play:hover {
+  background-color: hsl(var(--primary) / 0.85);
+}
+
+.ab-ico {
+  width: 15px;
+  height: 15px;
+}
+
+.ab-ico-pause {
+  display: none;
+}
+
+.audio-bar.playing .ab-ico-play {
+  display: none;
+}
+
+.audio-bar.playing .ab-ico-pause {
+  display: block;
+}
+
+/* 竖向进度条：底部为 0、顶部为末尾；点哪跳哪，按住拖动可连续定位 */
+.ab-seek {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 96px;
+  cursor: pointer;
+}
+
+.ab-seek-track {
+  position: relative;
+  width: 4px;
+  height: 100%;
+  border-radius: 2px;
+  background-color: hsl(var(--foreground) / 0.12);
+  overflow: hidden;
+}
+
+.ab-seek-fill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 0%;
+  border-radius: 2px;
+  background-color: hsl(var(--foreground) / 0.62);
+}
+
+.ab-seek-thumb {
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: 11px;
+  height: 11px;
+  margin-bottom: -5.5px;
+  margin-left: -5.5px;
+  border: 2px solid hsl(var(--primary));
+  border-radius: 50%;
+  background-color: hsl(var(--background));
+  box-shadow: 0 1px 3px hsl(var(--foreground) / 0.25);
+  pointer-events: none;
+}
+
+.ab-time {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.625rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+}
+
+.ab-time-cur {
+  color: hsl(var(--foreground));
+}
+
+.ab-time-total {
+  opacity: 0.55;
+}
+
+.ab-speed {
+  width: 30px;
+  height: 20px;
+  border: 1px solid hsl(var(--border));
+  border-radius: 999px;
+  font-size: 0.5625rem;
+  font-weight: 600;
+}
+
+.ab-speed.on {
+  border-color: hsl(var(--primary));
+  color: hsl(var(--foreground));
 }
 
 /* 响应式：小屏收敛 */
@@ -1358,6 +1512,13 @@ body[data-page-align="left"] .audio-bar {
   }
   .toolbar-row {
     grid-template-columns: 1fr auto;
+  }
+  .audio-bar {
+    width: 52px;
+    border-radius: 1rem;
+  }
+  .ab-seek {
+    height: 82px;
   }
 }
 

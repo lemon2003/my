@@ -606,31 +606,100 @@
     toast("页面位置：" + ALIGN_TEXT[next]);
   });
 
-  /* 靠左时左下角就是正文了，把播放器放进试卷右边那段空隙里；
-     空隙不够（窗口窄、放大很多）就退回底部居中，并且始终不钻到答案面板底下 */
+  /* --------------------------------------------------------- 播放器定位 */
+  //
+  // 播放器是一个竖向小胶囊：默认贴在页面左侧、竖直居中；按住（除按钮与进度条外
+  // 的任何地方）可拖到任意位置，位置记在 localStorage 里；双击顶部耳机把手复位。
+  // 旧版本会按「页面靠左」的空隙自动漂移，那套逻辑已废弃。
+
+  var AUDIO_POS_KEY = "cet6.audioBarPos";
+
+  function readAudioPos() {
+    try {
+      var v = JSON.parse(localStorage.getItem(AUDIO_POS_KEY) || "null");
+      if (v && typeof v.x === "number" && typeof v.y === "number") return v;
+    } catch (e) {}
+    return null;
+  }
+
+  function saveAudioPos(x, y) {
+    try {
+      localStorage.setItem(AUDIO_POS_KEY, JSON.stringify({ x: Math.round(x), y: Math.round(y) }));
+    } catch (e) {}
+  }
+
+  function clearAudioPos() {
+    try {
+      localStorage.removeItem(AUDIO_POS_KEY);
+    } catch (e) {}
+  }
+
+  function applyAudioPos(x, y) {
+    var w = audioBar.offsetWidth || 58;
+    var h = audioBar.offsetHeight || 240;
+    var maxX = Math.max(4, window.innerWidth - w - 4);
+    var maxY = Math.max(4, window.innerHeight - h - 4);
+    var px = Math.min(Math.max(4, Math.round(x)), maxX);
+    var py = Math.min(Math.max(4, Math.round(y)), maxY);
+    audioBar.style.left = px + "px";
+    audioBar.style.top = py + "px";
+    return { x: px, y: py };
+  }
+
   function placeAudioBar() {
-    if (!audioBar) return;
-    if (alignMode !== "left" || !audioBar.classList.contains("show")) {
-      audioBar.style.left = "";
-      audioBar.style.transform = "";
+    if (!audioBar || !audioBar.classList.contains("show")) return;
+    var saved = readAudioPos();
+    if (saved) {
+      applyAudioPos(saved.x, saved.y);
       return;
     }
-    var barW = audioBar.getBoundingClientRect().width;
-    if (!barW) return;
-    var vw = window.innerWidth;
-    var pad = 24;
-    var limit = vw - pad;
-    if (ansDrawer && ansDrawer.classList.contains("open")) {
-      limit = Math.min(limit, Math.round(ansDrawer.getBoundingClientRect().left) - pad);
-    }
-    var page = pagesEl.querySelector(".pdf-page");
-    var pageRight = page ? page.getBoundingClientRect().right : pad;
-    var room = limit - (pageRight + pad);
-    var left = room >= barW ? pageRight + pad + (room - barW) / 2 : vw / 2 - barW / 2;
-    left = Math.max(pad, Math.min(left, limit - barW));
-    audioBar.style.left = Math.round(left) + "px";
-    audioBar.style.transform = "none";
+    var h = audioBar.offsetHeight || 240;
+    applyAudioPos(16, Math.max(12, (window.innerHeight - h) / 2));
   }
+
+  (function enableAudioDrag() {
+    if (!audioBar) return;
+    var drag = null;
+
+    audioBar.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      // 按钮和进度条有自己的交互，不当作拖动把手
+      if (e.target.closest && e.target.closest("button, .ab-seek")) return;
+      var r = audioBar.getBoundingClientRect();
+      drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+      audioBar.classList.add("dragging");
+      try {
+        audioBar.setPointerCapture(e.pointerId);
+      } catch (err) {}
+      e.preventDefault();
+    });
+
+    audioBar.addEventListener("pointermove", function (e) {
+      if (!drag) return;
+      applyAudioPos(e.clientX - drag.dx, e.clientY - drag.dy);
+    });
+
+    function endDrag(e) {
+      if (!drag) return;
+      drag = null;
+      audioBar.classList.remove("dragging");
+      var r = audioBar.getBoundingClientRect();
+      saveAudioPos(r.left, r.top);
+      try {
+        audioBar.releasePointerCapture(e.pointerId);
+      } catch (err) {}
+    }
+
+    audioBar.addEventListener("pointerup", endDrag);
+    audioBar.addEventListener("pointercancel", endDrag);
+
+    audioBar.addEventListener("dblclick", function (e) {
+      if (e.target.closest && e.target.closest("button")) return;
+      clearAudioPos();
+      placeAudioBar();
+      toast("播放器已复位到左侧");
+    });
+  })();
 
   /* ------------------------------------------------------------ 页码导航 */
 
@@ -867,6 +936,138 @@
     }
     tryLocalAudio(0);
   });
+
+  /* ------------------------------------------------ 播放器自绘控件（竖排） */
+  //
+  // 原生 <audio controls> 只能横排，且在小宽度下必然压正文，所以界面上换成
+  // 自绘的竖排控件：播放键、竖向进度条、双行时间、倍速。原生元素只留作播放引擎。
+
+  var abPlay = document.getElementById("abPlay");
+  var abSeek = document.getElementById("abSeek");
+  var abSeekFill = document.getElementById("abSeekFill");
+  var abSeekThumb = document.getElementById("abSeekThumb");
+  var abTimeCur = document.getElementById("abTimeCur");
+  var abTimeTotal = document.getElementById("abTimeTotal");
+  var abSpeed = document.getElementById("abSpeed");
+
+  var SPEEDS = [1, 1.25, 1.5, 2, 0.75];
+  var speedIdx = 0;
+
+  function fmtClock(sec) {
+    if (!isFinite(sec) || sec < 0) sec = 0;
+    var m = Math.floor(sec / 60);
+    var s = Math.floor(sec % 60);
+    return m + ":" + (s < 10 ? "0" + s : "" + s);
+  }
+
+  function syncProgress() {
+    var d = audioEl.duration;
+    var cur = audioEl.currentTime || 0;
+    var pct = isFinite(d) && d > 0 ? Math.min(100, Math.max(0, (cur / d) * 100)) : 0;
+    if (abSeekFill) abSeekFill.style.height = pct + "%";
+    if (abSeekThumb) abSeekThumb.style.bottom = pct + "%";
+    if (abTimeCur) abTimeCur.textContent = fmtClock(cur);
+    if (abTimeTotal) abTimeTotal.textContent = isFinite(d) && d > 0 ? fmtClock(d) : "--:--";
+  }
+
+  function syncPlayState() {
+    audioBar.classList.toggle("playing", !audioEl.paused && !audioEl.ended);
+  }
+
+  audioEl.addEventListener("timeupdate", syncProgress);
+  audioEl.addEventListener("loadedmetadata", syncProgress);
+  audioEl.addEventListener("durationchange", syncProgress);
+  audioEl.addEventListener("seeked", syncProgress);
+  audioEl.addEventListener("play", function () {
+    // 换源后 playbackRate 会被重置，每次开播重新对齐当前倍速
+    if (audioEl.playbackRate !== SPEEDS[speedIdx]) audioEl.playbackRate = SPEEDS[speedIdx];
+    syncPlayState();
+  });
+  audioEl.addEventListener("pause", syncPlayState);
+  audioEl.addEventListener("ended", syncPlayState);
+
+  if (abPlay) {
+    abPlay.addEventListener("click", function () {
+      if (audioEl.paused || audioEl.ended) audioEl.play().catch(function () {});
+      else audioEl.pause();
+    });
+  }
+
+  function seekToRatio(ratio) {
+    var d = audioEl.duration;
+    if (!isFinite(d) || d <= 0) return;
+    audioEl.currentTime = Math.min(Math.max(0, ratio) * d, Math.max(0, d - 0.05));
+    syncProgress();
+  }
+
+  function ratioFromEvent(e) {
+    var r = abSeek.getBoundingClientRect();
+    if (!r.height) return 0;
+    return Math.min(1, Math.max(0, (r.bottom - e.clientY) / r.height));
+  }
+
+  if (abSeek) {
+    (function () {
+      var seeking = false;
+      abSeek.addEventListener("pointerdown", function (e) {
+        if (e.button !== 0) return;
+        seeking = true;
+        try {
+          abSeek.setPointerCapture(e.pointerId);
+        } catch (err) {}
+        seekToRatio(ratioFromEvent(e));
+        e.preventDefault();
+        e.stopPropagation();
+      });
+      abSeek.addEventListener("pointermove", function (e) {
+        if (!seeking) return;
+        seekToRatio(ratioFromEvent(e));
+      });
+      function stop(e) {
+        if (!seeking) return;
+        seeking = false;
+        try {
+          abSeek.releasePointerCapture(e.pointerId);
+        } catch (err) {}
+      }
+      abSeek.addEventListener("pointerup", stop);
+      abSeek.addEventListener("pointercancel", stop);
+
+      // 键盘微调：上下方向键 ±5 秒，Home/End 跳首尾
+      abSeek.addEventListener("keydown", function (e) {
+        var d = audioEl.duration;
+        if (!isFinite(d) || d <= 0) return;
+        if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+          e.preventDefault();
+          audioEl.currentTime = Math.min(d, audioEl.currentTime + 5);
+          syncProgress();
+        } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          audioEl.currentTime = Math.max(0, audioEl.currentTime - 5);
+          syncProgress();
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          audioEl.currentTime = 0;
+          syncProgress();
+        } else if (e.key === "End") {
+          e.preventDefault();
+          audioEl.currentTime = Math.max(0, d - 0.5);
+          syncProgress();
+        }
+      });
+    })();
+  }
+
+  if (abSpeed) {
+    abSpeed.addEventListener("click", function () {
+      speedIdx = (speedIdx + 1) % SPEEDS.length;
+      var rate = SPEEDS[speedIdx];
+      audioEl.playbackRate = rate;
+      abSpeed.textContent = rate + "×";
+      abSpeed.classList.toggle("on", rate !== 1);
+      toast("播放速度：" + rate + "×");
+    });
+  }
 
   /* 空格键播放/暂停。
      注意不能因为焦点落在按钮上就放行：点完「听力」按钮焦点仍停在它上面，
