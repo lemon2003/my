@@ -2015,16 +2015,9 @@
     toggleAnswers();
   });
 
-  document.addEventListener("click", function (e) {
-    if (!ansDrawer || !ansDrawer.classList.contains("open")) return;
-    if (ansDrawer.contains(e.target)) return;
-    // 词典卡片是浮在面板上的独立元素，点它不该把整个面板关掉
-    if (dictCard && dictCard.contains(e.target)) return;
-    // 点工具栏上的其它按钮（换主题、全屏等）不该把面板关掉
-    if (e.target.closest && e.target.closest(".reader-toolbar")) return;
-    toggleAnswers(false);
-  });
-
+  /* 面板只在「手动」操作时收起：点右上角关闭按钮、再点一次工具栏的「答案」按钮、
+     或按 Esc。以前这里还有一条「点面板外任意处就关」的全局 click 监听，
+     结果查答案时顺手点一下正文或翻个页，面板就没了，已删除。 */
   document.addEventListener("keydown", function (e) {
     if (e.key === "Escape" && ansDrawer && ansDrawer.classList.contains("open")) toggleAnswers(false);
   });
