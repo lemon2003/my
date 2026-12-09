@@ -6,6 +6,18 @@
   var MIN_ZOOM = 50;
   var MAX_ZOOM = 300;
   var STEP = 25;
+  /* 「适配栏宽」模式受这条下限保护：栏再窄，也要让整页放进可视区，
+     所以 fit 算出来的百分比不受 MIN_ZOOM 限制，只挡住缩放按钮继续往下点 */
+  var FIT_MIN = 22;
+  var PAGE_PAD = 26; // 页面左右各留 13px，避免贴边
+  /* canvas 采样倍率上限。原来取 2，双栏时一张 A4 要画 1400x1900 像素，
+     每次重绘都在主线程跑几百毫秒（file:// 下没有 Worker，全在主线程）。
+     1.5 在 150% 缩放的屏幕上依然清晰，像素量比 2 少 44%。 */
+  var DPR_CAP = 1.5;
+  /* 「适配栏宽」的页面宽度上限：单栏（解析收起）时 1440 屏上若真按满宽算，
+     A4 会被放大到 230% 以上，一行字要横扫整屏，反而难读。
+     1180px 仍然是满屏观感，只是两侧留一点呼吸位。 */
+  var MAX_FIT_W = 1180;
 
   var scrollEl = document.getElementById("readerScroll");
   var pagesEl = document.getElementById("pages");
@@ -19,6 +31,10 @@
 
   var state = {
     zoom: DEFAULT_ZOOM,
+    /* fit=true 表示「按栏宽自适应」：窗口或分栏宽度一变就重算缩放，
+       用户点了 +/- 之后转成手动缩放（fit=false） */
+    fit: true,
+    naturalW: 595.28,
     pdf: null,
     numPages: 0,
     currentPage: 1,
@@ -26,6 +42,40 @@
     pages: [],
     history: [],
   };
+
+  /* 按容器宽度算出「刚好铺满」的缩放百分比 */
+  function fitZoom(container, naturalW) {
+    var w = (container && container.clientWidth ? container.clientWidth : 0) - PAGE_PAD;
+    if (w <= 0 || !naturalW) return DEFAULT_ZOOM;
+    return fitZoomWidth(w, naturalW);
+  }
+
+  function fitZoomWidth(w, naturalW) {
+    if (w <= 0 || !naturalW) return DEFAULT_ZOOM;
+    w = Math.min(w, MAX_FIT_W);
+    var z = Math.round((w / naturalW) * 100);
+    return Math.min(MAX_ZOOM, Math.max(FIT_MIN, z));
+  }
+
+  /* 打开时先猜「试卷栏会有多宽」：默认会并排解析，所以按半栏算。
+     这样首次渲染就是最终尺寸，不会出现「先按全宽画一遍、展开解析后再缩回去」
+     的二次全量重绘（那是打开瞬间卡一下的主因之一）。 */
+  function expectedPaperWidth() {
+    var w = scrollEl.clientWidth || 0;
+    var pref = null;
+    try {
+      pref = localStorage.getItem("cet6:ansPaneOpen");
+    } catch (e) {}
+    if (pref === "0") return w - PAGE_PAD;
+    return Math.max(320, (w - 7) * 0.5 - PAGE_PAD);
+  }
+
+  /* 滚动区顶部那条留白（给悬浮工具栏让位的 padding）：
+     跳页 / 缩放后定位要用它来抵消，否则页面会被推到留白以下 */
+  function scrollPadTop(el) {
+    var target = el || scrollEl;
+    return parseFloat(window.getComputedStyle(target).paddingTop) || 0;
+  }
 
   /* ------------------------------------------------------------ 基础工具 */
 
@@ -62,7 +112,8 @@
         tipEl.style.left = r.left + r.width / 2 + "px";
         tipEl.style.top = r.bottom + 8 + "px";
         requestAnimationFrame(function () {
-          tipEl.classList.add("show");
+          // 鼠标移得太快时 hideTip 已经把 tipEl 置空了，这里要挡住
+          if (tipEl) tipEl.classList.add("show");
         });
       });
       n.addEventListener("mouseleave", hideTip);
@@ -120,7 +171,23 @@
     return page.ink.getContext("2d");
   }
 
+  /* 按当前页尺寸把批注 canvas 的分辨率调好（第一次落笔 / 缩放后才需要） */
+  function ensureInkSize(page) {
+    var vp = page.inkViewport;
+    if (!vp) return false;
+    var dpr = page.inkDpr || 1;
+    var pw = Math.max(1, Math.floor(vp.w * dpr));
+    var ph = Math.max(1, Math.floor(vp.h * dpr));
+    if (page.ink.width !== pw || page.ink.height !== ph) {
+      page.ink.width = pw;
+      page.ink.height = ph;
+    }
+    page.ink.dataset.dpr = String(dpr);
+    return true;
+  }
+
   function redrawPage(page) {
+    if (!ensureInkSize(page)) return;
     var ctx = inkCtx(page);
     if (!ctx) return;
     var dpr = Number(page.ink.dataset.dpr || 1);
@@ -235,6 +302,8 @@
 
     page.ink.addEventListener("pointerdown", function (e) {
       if (state.tool === "pointer") return;
+      // 页面还没渲染（或还没分配批注位图）时先建尺寸，否则线宽会算错
+      if (!ensureInkSize(page)) return;
       e.preventDefault();
       try {
         page.ink.setPointerCapture(e.pointerId);
@@ -313,6 +382,41 @@
      解码成 Uint8Array 后交给 PDF.js —— 全程不经网络，也不需要本地服务器。 */
   var IS_FILE = location.protocol === "file:";
 
+  /* 一份 PDF 的 base64 有十几到二十几 MB，一次性 atob + 逐字节写 Uint8Array，
+     主线程要连续占用 200ms 左右，打开瞬间那一"顿"就是它。
+     这里按时间片切块：每块最多占用 8ms 就交还主线程，页面全程能响应，
+     滚动/点击不会被卡住（总耗时略增，但体感顺畅得多）。 */
+  function decodeB64Async(b64, onProgress) {
+    return new Promise(function (resolve, reject) {
+      try {
+        var total = Math.floor(b64.length / 4) * 3;
+        var out = new Uint8Array(total);
+        var i = 0;
+        var o = 0;
+        var SLICE = 512 * 1024; // 每块 base64 长度（4 的倍数）
+        var BUDGET = 8; // 每帧最多占用 8ms
+
+        function step() {
+          var t0 = performance.now();
+          while (i < b64.length && performance.now() - t0 < BUDGET) {
+            var end = Math.min(i + SLICE, b64.length);
+            end -= (end - i) % 4;
+            if (end <= i) end = Math.min(b64.length, i + 4);
+            var bin = atob(b64.slice(i, end));
+            for (var k = 0; k < bin.length; k++) out[o++] = bin.charCodeAt(k);
+            i = end;
+          }
+          if (onProgress) onProgress(i / b64.length);
+          if (i < b64.length) setTimeout(step, 0);
+          else resolve(o === total ? out : out.subarray(0, o));
+        }
+        step();
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
   function base64ToBytes(b64) {
     var bin = atob(b64);
     var n = bin.length;
@@ -329,15 +433,15 @@
         var b64 = store[slug];
         if (!b64) return reject(new Error("NO_DATA"));
         store[slug] = null; // 尽快释放这几十万字符
-        var bytes;
-        try {
-          bytes = base64ToBytes(b64);
-        } catch (e) {
-          return reject(e);
-        }
-        b64 = null;
-        // file:// 下创建 Worker 会抛 SecurityError，PDF.js 会自动退回主线程（fake worker）
-        pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise.then(resolve, reject);
+        decodeB64Async(b64, function (p) {
+          statusText.textContent = "正在解码试卷…" + Math.round(p * 100) + "%";
+        }).then(
+          function (bytes) {
+            b64 = null;
+            pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise.then(resolve, reject);
+          },
+          reject
+        );
       }
 
       if (store[slug]) return decode();
@@ -352,29 +456,78 @@
     });
   }
 
-  pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+  /* --------------------------------------------------------- Worker 准备 */
+  /* file:// 下 PDF.js 用 workerSrc 建 Worker 会被同源策略拒掉，于是自动退回
+     「fake worker」——所有解析与绘制都跑在主线程，一滚动就掉帧。
+     实测 file:// 页面本身可以用 blob: URL 起 Worker，所以把 worker 源码预存成
+     字符串（assets/vendor/pdf.worker.src.js），再转成 blob URL 交给 PDF.js，
+     解析和绘制就回到独立线程。缺这个文件时安静降级为主线程模式。 */
+  var workerReady = new Promise(function (resolve) {
+    if (!IS_FILE) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+      resolve();
+      return;
+    }
+    var s = document.createElement("script");
+    s.src = "assets/vendor/pdf.worker.src.js";
+    s.onload = function () {
+      try {
+        var src = window.PDFJS_WORKER_SRC;
+        if (!src) throw new Error("EMPTY");
+        var url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+        pdfjsLib.GlobalWorkerOptions.workerSrc = url;
+        window.PDFJS_WORKER_SRC = null; // 1MB 字符串用完就放
+      } catch (e) {
+        console.warn("[pdf] blob worker 启动失败，退回主线程渲染：", e && e.message);
+      }
+      resolve();
+    };
+    s.onerror = function () {
+      resolve();
+    };
+    document.head.appendChild(s);
+  });
 
   statusEl.classList.add("show");
   if (IS_FILE) statusText.textContent = "正在读取本地试卷…";
 
-  var docPromise = IS_FILE
-    ? loadLocalPdf(paper.slug)
-    : pdfjsLib.getDocument({ url: paper.pdf, isEvalSupported: false }).promise.catch(function (err) {
-        // 有些宿主环境（如编辑器的内置预览面板）只放行脚本/样式/音频这类文本或媒体资源，
-        // PDF 会被 404/403 挡掉。此时退回 base64 资源，与 file:// 下的读取方式一致，
-        // 保证双击、本地 http、受限沙箱三种场景都能打开试卷。
-        console.warn("[pdf] 直连失败，改用 base64 资源：", err && err.message);
-        statusText.textContent = "正在读取本地试卷…";
-        return loadLocalPdf(paper.slug);
-      });
+  var docPromise = workerReady.then(function () {
+    return IS_FILE
+      ? loadLocalPdf(paper.slug)
+      : pdfjsLib.getDocument({ url: paper.pdf, isEvalSupported: false }).promise.catch(function (err) {
+          // 有些宿主环境（如编辑器的内置预览面板）只放行脚本/样式/音频这类文本或媒体资源，
+          // PDF 会被 404/403 挡掉。此时退回 base64 资源，与 file:// 下的读取方式一致，
+          // 保证双击、本地 http、受限沙箱三种场景都能打开试卷。
+          console.warn("[pdf] 直连失败，改用 base64 资源：", err && err.message);
+          statusText.textContent = "正在读取本地试卷…";
+          return loadLocalPdf(paper.slug);
+        });
+  });
 
   docPromise
     .then(function (pdf) {
       state.pdf = pdf;
       state.numPages = pdf.numPages;
-      buildPages();
-      statusEl.classList.remove("show");
-      pageCounter.textContent = "1 / " + state.numPages;
+      // 取第 1 页的原始宽度，作为「适配栏宽」的基准（不同考次的卷面尺寸可能不同）
+      return pdf
+        .getPage(1)
+        .then(function (pg) {
+          state.naturalW = pg.getViewport({ scale: 1 }).width || 595.28;
+          if (state.fit) state.zoom = fitZoomWidth(expectedPaperWidth(), state.naturalW);
+          zoomValue.textContent = state.zoom + "%";
+          buildPages();
+          statusEl.classList.remove("show");
+          pageCounter.textContent = "1 / " + state.numPages;
+          autoOpenAns();
+        })
+        .catch(function () {
+          if (state.fit) state.zoom = fitZoomWidth(expectedPaperWidth(), state.naturalW);
+          zoomValue.textContent = state.zoom + "%";
+          buildPages();
+          statusEl.classList.remove("show");
+          pageCounter.textContent = "1 / " + state.numPages;
+          autoOpenAns();
+        });
     })
     .catch(function (err) {
       console.error(err);
@@ -394,7 +547,7 @@
         }
       });
     },
-    { root: scrollEl, rootMargin: "600px 0px 600px 0px" }
+    { root: scrollEl, rootMargin: "320px 0px 320px 0px" }
   );
 
   function buildPages() {
@@ -438,11 +591,10 @@
       var guessH = 841.89 * scale;
       wrap.style.width = guessW + "px";
       wrap.style.height = guessH + "px";
+      /* 批注层只占位不分配位图（1x1），真正落笔时才按页面尺寸建 canvas */
       ink.dataset.dpr = "1";
-      ink.width = Math.floor(guessW);
-      ink.height = Math.floor(guessH);
-      ink.style.width = guessW + "px";
-      ink.style.height = guessH + "px";
+      ink.width = 1;
+      ink.height = 1;
 
       renderObserver.observe(wrap);
     }
@@ -456,36 +608,51 @@
     if (!p) return;
     var scale = state.zoom / 100;
 
+    // 缩放/分栏变化会重渲染同一张 canvas：上一轮没画完就先取消，否则
+    // PDF.js 会抛 "Cannot use the same canvas during multiple render() operations"
+    if (p.renderTask) {
+      try {
+        p.renderTask.cancel();
+      } catch (e) {}
+      p.renderTask = null;
+    }
+
     state.pdf.getPage(index + 1).then(function (pg) {
       var viewport = pg.getViewport({ scale: scale });
-      var dpr = Math.min(window.devicePixelRatio || 1, 2);
+      var dpr = Math.min(window.devicePixelRatio || 1, DPR_CAP);
 
       p.viewport = viewport;
       p.wrap.style.width = viewport.width + "px";
       p.wrap.style.height = viewport.height + "px";
 
+      /* canvas 的显示尺寸交给 CSS（width:100% / height:auto）跟随 wrap，
+         这样缩放后还没重绘的页只是「旧图被拉伸」，不会错位成一角小图 */
       p.canvas.width = Math.floor(viewport.width * dpr);
       p.canvas.height = Math.floor(viewport.height * dpr);
-      p.canvas.style.width = viewport.width + "px";
-      p.canvas.style.height = viewport.height + "px";
 
       var ctx = p.canvas.getContext("2d");
       ctx.clearRect(0, 0, p.canvas.width, p.canvas.height);
 
-      pg.render({
+      var task = pg.render({
         canvasContext: ctx,
         viewport: viewport,
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
-      }).promise.then(function () {
-        p.rendered = true;
       });
+      p.renderTask = task;
+      task.promise
+        .then(function () {
+          p.rendered = true;
+        })
+        .catch(function () {});
 
-      p.ink.width = Math.floor(viewport.width * dpr);
-      p.ink.height = Math.floor(viewport.height * dpr);
-      p.ink.style.width = viewport.width + "px";
-      p.ink.style.height = viewport.height + "px";
-      p.ink.dataset.dpr = String(dpr);
-      redrawPage(p);
+      p.inkDpr = dpr;
+      p.inkViewport = { w: viewport.width, h: viewport.height };
+      /* 批注层不预先分配位图：只有真的画过东西的页才需要。
+         76 套卷每套 8~36 页，每页一张同尺寸 canvas 会白占几十 MB 显存 */
+      if (p.strokes.length) {
+        ensureInkSize(p);
+        redrawPage(p);
+      }
 
       renderTextLayer(p, pg, viewport);
     });
@@ -529,9 +696,28 @@
 
   /* -------------------------------------------------------------- 缩放 */
 
-  function setZoom(next) {
-    next = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next));
+  /* 缩放 / 改栏宽之后：视口附近的页立刻重绘，远处的只标记过期并重新挂观察者，
+     等滚到跟前才画。以前这里是整套 8~36 页全部重渲染，主线程一下就堵住了。 */
+  function rezoomPages(pagesArr, scrollContainer, renderFn, observer, margin) {
+    var box = scrollContainer.getBoundingClientRect();
+    var m = margin || 700;
+    pagesArr.forEach(function (p) {
+      p.rendered = false;
+      var r = p.wrap.getBoundingClientRect();
+      if (r.bottom > box.top - m && r.top < box.bottom + m) {
+        renderFn(p.index);
+      } else if (observer) {
+        // 先摘再挂：让仍在预渲染范围内的页立即重新触发一次
+        observer.unobserve(p.wrap);
+        observer.observe(p.wrap);
+      }
+    });
+  }
+
+  function setZoom(next, fromFit) {
+    next = Math.min(MAX_ZOOM, Math.max(FIT_MIN, next));
     if (next === state.zoom) return;
+    if (!fromFit) state.fit = false;
 
     var firstPage = state.pages[state.currentPage - 1];
     var ratio = 0;
@@ -544,16 +730,13 @@
     zoomValue.textContent = next + "%";
     hideHover();
 
-    state.pages.forEach(function (p) {
-      p.rendered = false;
-      renderPage(p.index);
-    });
+    rezoomPages(state.pages, scrollEl, renderPage, renderObserver, 700);
 
     requestAnimationFrame(function () {
       var page = state.pages[state.currentPage - 1];
       if (!page) return;
       var top =
-        page.wrap.offsetTop + page.wrap.offsetHeight * ratio - 72;
+        page.wrap.offsetTop + page.wrap.offsetHeight * ratio - scrollPadTop();
       scrollEl.scrollTo({ top: Math.max(0, top), behavior: "auto" });
       placeAudioBar();
     });
@@ -564,6 +747,15 @@
   });
   document.getElementById("zoomOut").addEventListener("click", function () {
     setZoom(state.zoom - STEP);
+  });
+  /* 点百分比回到「适配栏宽」 */
+  zoomValue.style.cursor = "pointer";
+  zoomValue.title = "点击恢复为适配宽度";
+  zoomValue.addEventListener("click", function () {
+    state.fit = true;
+    var z = fitZoom(scrollEl, state.naturalW);
+    if (z === state.zoom) return;
+    setZoom(z, true);
   });
 
   /* ---------------------------------------------------------- 页面位置 */
@@ -703,23 +895,34 @@
 
   /* ------------------------------------------------------------ 页码导航 */
 
+  /* 页码计算要读每页位置（forced layout），滚动时每帧跑 36 次很浪费。
+     压到一帧一次：offsetTop 只读一次，之后纯算术比较。 */
+  var pageTick = 0;
   function updateCurrentPage() {
-    var mid = scrollEl.getBoundingClientRect().top + scrollEl.clientHeight * 0.4;
-    var current = 1;
-    state.pages.forEach(function (p) {
-      var r = p.wrap.getBoundingClientRect();
-      if (r.top <= mid) current = p.index + 1;
+    if (pageTick) return;
+    pageTick = requestAnimationFrame(function () {
+      pageTick = 0;
+      var base = scrollEl.getBoundingClientRect().top;
+      var mid = scrollEl.clientHeight * 0.4;
+      var top = scrollEl.scrollTop;
+      var current = 1;
+      for (var i = 0; i < state.pages.length; i++) {
+        var p = state.pages[i];
+        var topInView = p.wrap.offsetTop - top + base;
+        if (topInView <= base + mid) current = p.index + 1;
+        else break;
+      }
+      if (current !== state.currentPage) {
+        state.currentPage = current;
+        pageCounter.textContent = current + " / " + state.numPages;
+      }
     });
-    if (current !== state.currentPage) {
-      state.currentPage = current;
-      pageCounter.textContent = current + " / " + state.numPages;
-    }
   }
 
   function goToPage(n) {
     var page = state.pages[n - 1];
     if (!page) return;
-    scrollEl.scrollTo({ top: page.wrap.offsetTop - 72, behavior: "smooth" });
+    scrollEl.scrollTo({ top: page.wrap.offsetTop - scrollPadTop(), behavior: "smooth" });
   }
 
   document.getElementById("pagePrev").addEventListener("click", function () {
@@ -1518,6 +1721,8 @@
         frame = 0;
         var hit = el && el.closest ? el.closest(".ans-text, .ans-script-body, .ans-word") : null;
         if (!hit) return hideHoverBox();
+        // 修改模式下悬停答案格不画取词方框，避免干扰点击
+        if (editMode && el.closest(".ans-cell")) return hideHoverBox();
         // 正在拖选文字时不要跟着框来框去
         var sel = window.getSelection();
         if (sel && !sel.isCollapsed && String(sel).trim()) return hideHoverBox();
@@ -1554,6 +1759,8 @@
       var hit = e.target.closest ? e.target.closest(".ans-text, .ans-script-body, .ans-word") : null;
       if (!hit) return;
       if (e.target.closest("button, summary")) return;
+      // 修改模式下点答案格/词库词是在切换字母，不要弹词典
+      if (editMode && e.target.closest && e.target.closest(".ans-cell")) return;
       var sel = window.getSelection();
       if (sel && !sel.isCollapsed && sel.toString().trim()) return;
       var found = wordAtCaret(e.clientX, e.clientY);
@@ -1628,6 +1835,110 @@
 
   /* --------------------------------------------------------- 参考答案面板 */
 
+  /* ---- 答案人工修正（存 localStorage） ----
+     来源数据（answers.js）偶尔有错。在答案面板里点「修改答案」进入修改模式后，
+     点击任意答案格即可循环切换字母（按题型决定可选范围），改动实时按
+     { slug: { 题型名: { 题号: 字母 } } } 存进 localStorage；渲染时优先取本地
+     修改值，改回原字母即自动还原。重建 answers.js 不会覆盖这里的修改。 */
+  var OVR_KEY = "cet6:answerOverrides";
+  var ansData = null;
+  var editMode = false;
+
+  function loadOverrides() {
+    try {
+      var o = JSON.parse(localStorage.getItem(OVR_KEY) || "{}");
+      return o && typeof o === "object" ? o : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveOverrides(o) {
+    try {
+      localStorage.setItem(OVR_KEY, JSON.stringify(o));
+    } catch (e) {}
+  }
+
+  function paperOvr() {
+    var o = loadOverrides();
+    return (o[paper.slug] && typeof o[paper.slug] === "object" ? o[paper.slug] : null) || {};
+  }
+
+  function setOvr(partName, num, letter) {
+    var o = loadOverrides();
+    if (!o[paper.slug]) o[paper.slug] = {};
+    if (!o[paper.slug][partName]) o[paper.slug][partName] = {};
+    o[paper.slug][partName][num] = letter;
+    saveOverrides(o);
+  }
+
+  function clearOvr(partName, num) {
+    var o = loadOverrides();
+    if (!o[paper.slug] || !o[paper.slug][partName]) return;
+    delete o[paper.slug][partName][num];
+    if (!Object.keys(o[paper.slug][partName]).length) delete o[paper.slug][partName];
+    if (!Object.keys(o[paper.slug]).length) delete o[paper.slug];
+    saveOverrides(o);
+  }
+
+  // 听力/仔细阅读四个选项；选词填空 15 个单词 A–O；信息匹配 16 个段落 A–P
+  function letterCycle(name) {
+    if (/选词/.test(name || "")) {
+      return ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O"];
+    }
+    if (/匹配/.test(name || "")) {
+      return ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P"];
+    }
+    return ["A", "B", "C", "D"];
+  }
+
+  // 把面板上的题型名映射到 answer_fixes.json 的 section key
+  function sectionOfPart(name) {
+    if (/听力/.test(name || "")) return "listening";
+    if (/选词/.test(name || "")) return "cloze";
+    if (/匹配/.test(name || "")) return "matching";
+    return "passage";
+  }
+
+  // 把 localStorage 里的全部修改整理成 answer_fixes.json 兼容格式，
+  // 导出的文件可直接合并进 _source/answer_fixes.json 固化进数据源
+  function buildFixesJson() {
+    var o = loadOverrides();
+    var out = {};
+    Object.keys(o).forEach(function (slug) {
+      var sec = {};
+      Object.keys(o[slug]).forEach(function (partName) {
+        var s = sectionOfPart(partName);
+        if (!sec[s]) sec[s] = {};
+        var m = o[slug][partName];
+        Object.keys(m).forEach(function (num) {
+          sec[s][num] = String(m[num]);
+        });
+      });
+      if (Object.keys(sec).length) out[slug] = sec;
+    });
+    return out;
+  }
+
+  function downloadFixes() {
+    var data = buildFixesJson();
+    if (!Object.keys(data).length) {
+      toast("还没有任何修改记录");
+      return;
+    }
+    var blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "answer_fixes_" + new Date().toISOString().slice(0, 10) + ".json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(function () {
+      URL.revokeObjectURL(a.href);
+    }, 1000);
+    toast("修改记录已导出为 JSON 文件");
+  }
+
   var ansDrawer = null;
   var ANS_W_KEY = "cet6:ansWidth";
   var ANS_W_DEFAULT = 416;
@@ -1699,6 +2010,27 @@
     head.className = "ans-head";
     var title = document.createElement("div");
     title.textContent = "参考答案";
+    var actions = document.createElement("div");
+    actions.className = "ans-head-actions";
+    var edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "icon-btn sm ans-edit-btn";
+    edit.setAttribute("aria-label", "修改答案");
+    edit.setAttribute("data-tip", "修改答案");
+    edit.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /><path d="m15 5 4 4" /></svg>';
+    edit.addEventListener("click", function (e) {
+      e.stopPropagation();
+      editMode = !editMode;
+      ansDrawer.classList.toggle("editing", editMode);
+      edit.classList.toggle("is-active", editMode);
+      if (ansData) renderAnswers(ansDrawer.querySelector(".ans-body"), ansData);
+      toast(
+        editMode
+          ? "修改模式：点击答案格切换字母，改完自动保存"
+          : "已退出修改模式（修改结果已保存）"
+      );
+    });
     var close = document.createElement("button");
     close.type = "button";
     close.className = "icon-btn sm";
@@ -1710,7 +2042,9 @@
       toggleAnswers(false);
     });
     head.appendChild(title);
-    head.appendChild(close);
+    actions.appendChild(edit);
+    actions.appendChild(close);
+    head.appendChild(actions);
 
     var body = document.createElement("div");
     body.className = "ans-body";
@@ -1743,7 +2077,7 @@
     if (listenLoading) return;
     listenLoading = true;
     var s = document.createElement("script");
-    s.src = "assets/js/listening.js?v=028c87";
+    s.src = "assets/js/listening.js?v=5d2f27";
     s.onload = s.onerror = function () {
       listenLoading = false;
       var q = listenQueue.slice();
@@ -1887,6 +2221,44 @@
   function renderAnswers(body, data) {
     body.innerHTML = "";
     var scriptHost = null;
+    var ovr = paperOvr();
+
+    // 修改模式提示条：放在面板最上方，含导出 / 还原入口
+    if (editMode) {
+      var bar = document.createElement("div");
+      bar.className = "ans-edit-bar";
+      var tip = document.createElement("span");
+      tip.textContent = "修改模式：点击答案格循环切换字母，改回原字母即还原；改动自动保存在本机。";
+      bar.appendChild(tip);
+      var hasAny = Object.keys(loadOverrides()).length > 0;
+      if (hasAny) {
+        var ex = document.createElement("button");
+        ex.type = "button";
+        ex.className = "ans-mini-btn";
+        ex.textContent = "导出修改记录";
+        ex.setAttribute("data-tip", "导出全部已改答案（JSON），用于固化进答案数据源");
+        ex.addEventListener("click", function (e) {
+          e.stopPropagation();
+          downloadFixes();
+        });
+        bar.appendChild(ex);
+      }
+      if (Object.keys(ovr).length) {
+        var reset = document.createElement("button");
+        reset.type = "button";
+        reset.className = "ans-mini-btn";
+        reset.textContent = "还原本套全部修改";
+        reset.addEventListener("click", function () {
+          var all = loadOverrides();
+          delete all[paper.slug];
+          saveOverrides(all);
+          renderAnswers(body, data);
+          toast("已还原本套全部修改");
+        });
+        bar.appendChild(reset);
+      }
+      body.appendChild(bar);
+    }
 
     (data.parts || []).forEach(function (part) {
       var block = document.createElement("div");
@@ -1899,7 +2271,8 @@
       var grid = document.createElement("div");
       grid.className = bank ? "ans-grid is-cloze" : "ans-grid";
       Object.keys(part.a).forEach(function (num) {
-        var letter = String(part.a[num]);
+        var orig = String(part.a[num]);
+        var letter = ovr[part.name] && ovr[part.name][num] ? String(ovr[part.name][num]) : orig;
         var word = bank ? bank[letter] : null;
 
         var cell = document.createElement("div");
@@ -1912,13 +2285,40 @@
         cell.appendChild(n);
         cell.appendChild(b);
 
-        if (word) {
+        if (bank) {
           cell.className += " ans-cell-cloze";
           var w = document.createElement("i");
           w.className = "ans-word";
-          w.textContent = word;
+          w.textContent = word || "";
           cell.appendChild(w);
         }
+
+        if (letter !== orig) {
+          cell.classList.add("is-modified");
+          cell.title = "已修改（原答案 " + orig + "）";
+        }
+
+        // 修改模式下点击答案格循环切换字母；切回原字母视为还原
+        cell.addEventListener("click", function (e) {
+          if (!editMode) return;
+          e.stopPropagation();
+          var cyc = letterCycle(part.name);
+          var next = cyc[(cyc.indexOf(b.textContent) + 1) % cyc.length];
+          b.textContent = next;
+          if (bank) {
+            w.textContent = bank[next] || "";
+          }
+          if (next === orig) {
+            clearOvr(part.name, num);
+            cell.classList.remove("is-modified");
+            cell.title = "";
+          } else {
+            setOvr(part.name, num, next);
+            cell.classList.add("is-modified");
+            cell.title = "已修改（原答案 " + orig + "）";
+          }
+        });
+
         grid.appendChild(cell);
       });
 
@@ -1938,7 +2338,8 @@
       scriptHost.className = "ans-script";
       body.insertBefore(scriptHost, body.firstChild);
     }
-    if (!(data.parts || []).length) {
+    // 「听力原文」模式（transcriptOnly）不提示缺答案——它本来就不是答案面板
+    if (!(data.parts || []).length && !data.transcriptOnly) {
       var tip = document.createElement("div");
       tip.className = "ans-empty";
       tip.textContent = "本套暂无客观题答案。";
@@ -1974,6 +2375,7 @@
   }
 
   function openDrawer(data) {
+    ansData = data;
     if (!ansDrawer) ansDrawer = buildAnswerDrawer();
     renderAnswers(ansDrawer.querySelector(".ans-body"), data);
     ansDrawer.classList.add("open");
@@ -2010,22 +2412,602 @@
     });
   }
 
+  /* --------------------------------------------------- 答案解析 PDF 右栏 */
+  //
+  // 2022-06 起的 30 套换用了带解析的资源：点「答案解析」在右侧展开一个独立的
+  // PDF 阅读器（独立缩放 / 滚动 / 页码），与左侧试卷并排对照，互不影响。
+  // 没有解析 PDF 的卷（2026-06 三套）回落到旧文字答案抽屉。
+  // file:// 双击模式下经 assets/ans-b64/{slug}.js 读取 base64 数据。
+
+  var ansPane = document.getElementById("ansPdfPane");
+  var ansScroll = document.getElementById("ansPdfScroll");
+  var ansPagesEl = document.getElementById("ansPdfPages");
+  var ansStatusEl = document.getElementById("ansPdfStatus");
+  var ansStatusText = document.getElementById("ansPdfStatusText");
+  var ansPageCounter = document.getElementById("ansPdfPage");
+  var ansZoomValueEl = document.getElementById("ansPdfZoomValue");
+
+  var ansState = {
+    pdf: null,
+    numPages: 0,
+    pages: [],
+    zoom: 100,
+    fit: true,
+    naturalW: 595.28,
+    currentPage: 1,
+    observer: null,
+    MIN: 22,
+    MAX: 300,
+    STEP: 20,
+  };
+  var ansProbed = false;
+  var ansHasPdf = false;
+  var ansLoading = null;
+
+  /* ------------------------------------------------- 双栏宽度 / 分隔条 */
+
+  var readerBody = document.getElementById("readerBody");
+  var paneSplitter = document.getElementById("paneSplitter");
+  var ANS_W_KEY = "cet6:ansPaneW";
+  var PANE_PREF_KEY = "cet6:ansPaneOpen";
+
+  /* 把解析栏宽度定成像素值（拖分隔条用）。留出最小可读宽度，防止把某一栏拖没 */
+  function applyAnsWidthPx(px, persist) {
+    if (!readerBody) return 0;
+    var rect = readerBody.getBoundingClientRect();
+    if (!rect.width) return 0;
+    var min = Math.max(300, rect.width * 0.26);
+    var max = rect.width - Math.max(360, rect.width * 0.26);
+    if (max < min) return 0;
+    var w = Math.round(Math.min(max, Math.max(min, px)));
+    readerBody.style.setProperty("--ans-w", w + "px");
+    if (persist) {
+      try {
+        localStorage.setItem(ANS_W_KEY, String(w));
+      } catch (e) {}
+    }
+    return w;
+  }
+
+  /* 两侧都在「适配栏宽」模式下时，栏宽变了要重算缩放 */
+  function refitBoth() {
+    if (state.fit) {
+      var z = fitZoom(scrollEl, state.naturalW);
+      if (z !== state.zoom) setZoom(z, true);
+      else keepPaperTop();
+    }
+    if (ansState.fit && ansState.pdf) {
+      var az = fitZoom(ansScroll, ansState.naturalW);
+      if (az !== ansState.zoom) setAnsZoom(az, true);
+      keepAnsTop();
+    }
+  }
+
+  /* 重渲染是异步的：等两帧让页面尺寸落定后再把当前页顶部贴回原位，
+     否则栏宽一变就会滚到半页中间（bar 会盖住正文） */
+  function keepPaperTop() {
+    var n = state.currentPage;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        var p = state.pages[n - 1];
+        if (p) scrollEl.scrollTop = Math.max(0, p.wrap.offsetTop - scrollPadTop());
+      });
+    });
+  }
+
+  function keepAnsTop() {
+    var n = ansState.currentPage;
+    requestAnimationFrame(function () {
+      requestAnimationFrame(function () {
+        var p = ansState.pages[n - 1];
+        if (p) ansScroll.scrollTop = Math.max(0, p.wrap.offsetTop - scrollPadTop(ansScroll));
+      });
+    });
+  }
+
+  (function enableSplitter() {
+    if (!paneSplitter || !readerBody) return;
+    var dragging = false;
+
+    /* 双击恢复 1:1 */
+    function resetSplit() {
+      readerBody.style.removeProperty("--ans-w");
+      try {
+        localStorage.removeItem(ANS_W_KEY);
+      } catch (e) {}
+      refitBoth();
+    }
+
+    paneSplitter.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      dragging = true;
+      document.body.classList.add("pane-resizing");
+      try {
+        paneSplitter.setPointerCapture(e.pointerId);
+      } catch (err) {}
+      /* 这里不能 preventDefault：它会连后面的 dblclick 一起吞掉，
+         而双击分隔条是用来恢复 1:1 的。分隔条本身没有可选内容，
+         拖拽期间由 body.pane-resizing 负责禁选。 */
+    });
+
+    paneSplitter.addEventListener("pointermove", function (e) {
+      if (!dragging) return;
+      var rect = readerBody.getBoundingClientRect();
+      applyAnsWidthPx(rect.right - e.clientX, false);
+    });
+
+    function endDrag(e) {
+      if (!dragging) return;
+      dragging = false;
+      document.body.classList.remove("pane-resizing");
+      var rect = readerBody.getBoundingClientRect();
+      applyAnsWidthPx(rect.right - (e && e.clientX ? e.clientX : rect.right), true);
+      refitBoth();
+    }
+    paneSplitter.addEventListener("pointerup", endDrag);
+    paneSplitter.addEventListener("pointercancel", endDrag);
+
+    // 双击恢复 1:1
+    paneSplitter.addEventListener("dblclick", resetSplit);
+  })();
+
+  /* 恢复到上次拖到的栏宽（窗口变小了会被 applyAnsWidthPx 夹回合法区间） */
+  (function restoreAnsWidth() {
+    var saved = 0;
+    try {
+      saved = Number(localStorage.getItem(ANS_W_KEY));
+    } catch (e) {}
+    if (saved > 0) readerBody.style.setProperty("--ans-w", saved + "px");
+  })();
+
+  /* 打开试卷后：该套有解析 PDF 就默认并排展开（用户上次手动收起过则尊重偏好） */
+  function autoOpenAns() {
+    probeAnsPdf().then(function (has) {
+      if (!has) {
+        /* 这套没有解析 PDF：把刚才按「半栏」估的缩放放回全宽 */
+        if (state.fit) {
+          var z = fitZoom(scrollEl, state.naturalW);
+          if (z !== state.zoom) setZoom(z, true);
+        }
+        return;
+      }
+      var pref = null;
+      try {
+        pref = localStorage.getItem(PANE_PREF_KEY);
+      } catch (e) {}
+      if (pref === "0") {
+        if (state.fit) {
+          var z0 = fitZoom(scrollEl, state.naturalW);
+          if (z0 !== state.zoom) setZoom(z0, true);
+        }
+        return;
+      }
+      openAnsPane(true);
+    });
+  }
+
+  function probeAnsPdf() {
+    if (ansProbed) return Promise.resolve(ansHasPdf);
+    if (IS_FILE) {
+      return new Promise(function (resolve) {
+        var s = document.createElement("script");
+        s.src = "assets/ans-b64/" + paper.slug + ".js";
+        s.onload = function () {
+          ansProbed = true;
+          ansHasPdf = Boolean(window.CET6_ANSB64 && window.CET6_ANSB64[paper.slug]);
+          resolve(ansHasPdf);
+        };
+        s.onerror = function () {
+          ansProbed = true;
+          ansHasPdf = false;
+          resolve(false);
+        };
+        document.head.appendChild(s);
+      });
+    }
+    return fetch("assets/answers/" + paper.slug + ".pdf", { method: "HEAD" })
+      .then(function (r) {
+        ansProbed = true;
+        ansHasPdf = r.ok;
+        return ansHasPdf;
+      })
+      .catch(function () {
+        ansProbed = true;
+        ansHasPdf = false;
+        return false;
+      });
+  }
+
+  function loadAnsLocal() {
+    return new Promise(function (resolve, reject) {
+      var store = window.CET6_ANSB64 || (window.CET6_ANSB64 = {});
+      function decode() {
+        var b64 = store[paper.slug];
+        if (!b64) return reject(new Error("NO_DATA"));
+        /* 解出字节后立刻释放这份 base64：解析 b64 有 10~20MB，常驻会白占
+           30MB 以上内存（试卷侧也一样）。面板反复开关恢复的是已解析的
+           pdf 文档对象，不需要重新解码 */
+        store[paper.slug] = null;
+        decodeB64Async(b64, function (p) {
+          ansStatusText.textContent = "正在解码解析…" + Math.round(p * 100) + "%";
+        }).then(
+          function (bytes) {
+            b64 = null;
+            pdfjsLib.getDocument({ data: bytes, isEvalSupported: false }).promise.then(resolve, reject);
+          },
+          reject
+        );
+      }
+      if (store[paper.slug]) return decode();
+      var s = document.createElement("script");
+      s.src = "assets/ans-b64/" + paper.slug + ".js";
+      s.onload = decode;
+      s.onerror = function () {
+        reject(new Error("NO_ASSET"));
+      };
+      document.head.appendChild(s);
+    });
+  }
+
+  function ensureAnsDoc() {
+    if (ansState.pdf) return Promise.resolve(ansState.pdf);
+    if (ansLoading) return ansLoading;
+    ansStatusEl.classList.add("show");
+    ansStatusText.textContent = "正在加载解析…";
+    ansLoading = workerReady
+      .then(function () {
+        return IS_FILE
+          ? loadAnsLocal()
+          : pdfjsLib
+              .getDocument({ url: "assets/answers/" + paper.slug + ".pdf", isEvalSupported: false })
+              .promise.catch(function (err) {
+                console.warn("[ans-pdf] 直连失败，改用 base64 资源：", err && err.message);
+                return loadAnsLocal();
+              });
+      })
+      .then(function (pdf) {
+        ansState.pdf = pdf;
+        ansState.numPages = pdf.numPages;
+        // 首次加载按「适配栏宽」定初始缩放
+        return pdf.getPage(1).then(function (pg) {
+          ansState.naturalW = pg.getViewport({ scale: 1 }).width || 595.28;
+          if (ansState.fit) ansState.zoom = fitZoom(ansScroll, ansState.naturalW);
+          ansZoomValueEl.textContent = ansState.zoom + "%";
+          buildAnsPages();
+          ansPageCounter.textContent = "1 / " + ansState.numPages;
+          ansStatusEl.classList.remove("show");
+          return pdf;
+        });
+      })
+      .catch(function (err) {
+        console.error(err);
+        ansStatusText.textContent = "解析文件加载失败，请确认 assets/answers/ 完整后刷新";
+        ansLoading = null;
+        return null;
+      });
+    return ansLoading;
+  }
+
+  function buildAnsPages() {
+    ansPagesEl.innerHTML = "";
+    ansState.pages = [];
+    if (ansState.observer) ansState.observer.disconnect();
+    ansState.observer = new IntersectionObserver(
+      function (entries) {
+        entries.forEach(function (entry) {
+          if (entry.isIntersecting) {
+            renderAnsPage(Number(entry.target.getAttribute("data-index")));
+          }
+        });
+      },
+      { root: ansScroll, rootMargin: "320px 0px 320px 0px" }
+    );
+
+    for (var i = 0; i < ansState.numPages; i++) {
+      var wrap = document.createElement("div");
+      wrap.className = "pdf-page";
+      wrap.setAttribute("data-index", i);
+      var canvas = document.createElement("canvas");
+      canvas.className = "page-canvas";
+      var textLayer = document.createElement("div");
+      textLayer.className = "text-layer";
+      wrap.appendChild(canvas);
+      wrap.appendChild(textLayer);
+      ansPagesEl.appendChild(wrap);
+
+      var pageObj = { index: i, wrap: wrap, canvas: canvas, textLayer: textLayer, textToken: 0, viewport: null, rendered: false };
+      ansState.pages.push(pageObj);
+
+      var scale = ansState.zoom / 100;
+      wrap.style.width = 595.28 * scale + "px";
+      wrap.style.height = 841.89 * scale + "px";
+      ansState.observer.observe(wrap);
+    }
+  }
+
+  function renderAnsPage(index) {
+    var p = ansState.pages[index];
+    if (!p || !ansState.pdf) return;
+    var scale = ansState.zoom / 100;
+    // 同试卷侧：重渲染前取消上一轮，避免同一 canvas 并发绘制
+    if (p.renderTask) {
+      try {
+        p.renderTask.cancel();
+      } catch (e) {}
+      p.renderTask = null;
+    }
+    ansState.pdf.getPage(index + 1).then(function (pg) {
+      var viewport = pg.getViewport({ scale: scale });
+      var dpr = Math.min(window.devicePixelRatio || 1, DPR_CAP);
+      p.viewport = viewport;
+      p.wrap.style.width = viewport.width + "px";
+      p.wrap.style.height = viewport.height + "px";
+      p.canvas.width = Math.floor(viewport.width * dpr);
+      p.canvas.height = Math.floor(viewport.height * dpr);
+      var ctx = p.canvas.getContext("2d");
+      ctx.clearRect(0, 0, p.canvas.width, p.canvas.height);
+      var ansTask = pg.render({
+        canvasContext: ctx,
+        viewport: viewport,
+        transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null,
+      });
+      p.renderTask = ansTask;
+      ansTask.promise
+        .then(function () {
+          p.rendered = true;
+        })
+        .catch(function () {});
+      // 解析也走同一套文字层机制：可以点词查义、选中复制
+      if (pdfjsLib.renderTextLayer) {
+        var token = (p.textToken || 0) + 1;
+        p.textToken = token;
+        pg.getTextContent().then(function (textContent) {
+          if (p.textToken !== token) return;
+          var layer = document.createElement("div");
+          layer.className = "text-layer";
+          layer.style.width = viewport.width + "px";
+          layer.style.height = viewport.height + "px";
+          layer.style.setProperty("--scale-factor", String(viewport.scale));
+          if (p.textLayer && p.textLayer.parentNode) {
+            p.textLayer.parentNode.replaceChild(layer, p.textLayer);
+          } else {
+            p.wrap.appendChild(layer);
+          }
+          p.textLayer = layer;
+          var task = pdfjsLib.renderTextLayer({
+            textContentSource: textContent,
+            container: layer,
+            viewport: viewport,
+            textDivs: [],
+          });
+          if (task && task.promise) task.promise.catch(function () {});
+        }).catch(function () {});
+      }
+    });
+  }
+
+  function setAnsZoom(next, fromFit) {
+    next = Math.min(ansState.MAX, Math.max(ansState.MIN, next));
+    if (next === ansState.zoom) return;
+    if (!fromFit) ansState.fit = false;
+    var firstPage = ansState.pages[ansState.currentPage - 1];
+    var ratio = 0;
+    if (firstPage && firstPage.wrap) {
+      var r = firstPage.wrap.getBoundingClientRect();
+      var sh = ansScroll.getBoundingClientRect();
+      ratio = Math.min(1, Math.max(0, (sh.top - r.top) / Math.max(1, r.height)));
+    }
+    ansState.zoom = next;
+    ansZoomValueEl.textContent = next + "%";
+    hideDict();
+    rezoomPages(ansState.pages, ansScroll, renderAnsPage, ansState.observer, 700);
+    requestAnimationFrame(function () {
+      var page = ansState.pages[ansState.currentPage - 1];
+      if (!page) return;
+      ansScroll.scrollTo({ top: Math.max(0, page.wrap.offsetTop + page.wrap.offsetHeight * ratio - scrollPadTop(ansScroll) - 8), behavior: "auto" });
+    });
+  }
+
+  function updateAnsCurrentPage() {
+    var mid = ansScroll.getBoundingClientRect().top + ansScroll.clientHeight * 0.4;
+    var current = 1;
+    ansState.pages.forEach(function (p) {
+      var r = p.wrap.getBoundingClientRect();
+      if (r.top <= mid) current = p.index + 1;
+    });
+    if (current !== ansState.currentPage) {
+      ansState.currentPage = current;
+      ansPageCounter.textContent = current + " / " + ansState.numPages;
+    }
+  }
+
+  function openAnsPane(lazy) {
+    document.body.classList.add("ans-pdf-open");
+    document.getElementById("bAnswer").classList.add("is-active");
+    closeDrawer();
+    hideDict();
+    placeAudioBar();
+    try {
+      localStorage.setItem(PANE_PREF_KEY, "1");
+    } catch (e) {}
+    // 栏宽在下一帧才生效：先让布局落定，再按新宽度重算缩放 / 加载解析
+    requestAnimationFrame(function () {
+      if (state.fit) {
+        var z = fitZoom(scrollEl, state.naturalW);
+        if (z !== state.zoom) setZoom(z, true);
+      }
+      if (ansState.pdf) {
+        if (ansState.fit) {
+          var az = fitZoom(ansScroll, ansState.naturalW);
+          if (az !== ansState.zoom) setAnsZoom(az, true);
+        }
+        return;
+      }
+      if (!lazy) {
+        ensureAnsDoc();
+        return;
+      }
+      /* 自动展开时不要和试卷抢主线程：b64 解码 + PDF.js 解析都要几百毫秒，
+         等试卷首屏稳住（空闲）再加载解析。timeout 兜底防止一直不空闲 */
+      var idle = window.requestIdleCallback || function (fn) {
+        return setTimeout(function () {
+          fn({ timeRemaining: function () { return 8; } });
+        }, 420);
+      };
+      idle(function () {
+        if (document.body.classList.contains("ans-pdf-open") && !ansState.pdf) ensureAnsDoc();
+      }, { timeout: 1600 });
+    });
+  }
+
+  function closeAnsPane(silent) {
+    document.body.classList.remove("ans-pdf-open");
+    document.getElementById("bAnswer").classList.remove("is-active");
+    hideDict();
+    /* 只有用户自己关（✕ / Esc / 再点一次按钮）才记「不想要双栏」；
+       程序性关闭（比如点了「听力原文」）不该改这个偏好 */
+    if (!silent) {
+      try {
+        localStorage.setItem(PANE_PREF_KEY, "0");
+      } catch (e) {}
+    }
+    placeAudioBar();
+    // 解析栏让出的空间回到试卷栏，仍然「适配栏宽」的话要放大回去
+    requestAnimationFrame(function () {
+      if (state.fit) {
+        var z = fitZoom(scrollEl, state.naturalW);
+        if (z !== state.zoom) setZoom(z, true);
+      }
+    });
+  }
+
+  function toggleAnsPane() {
+    if (document.body.classList.contains("ans-pdf-open")) closeAnsPane();
+    else openAnsPane();
+  }
+
+  document.getElementById("ansPdfClose").addEventListener("click", function (e) {
+    e.stopPropagation();
+    closeAnsPane();
+  });
+  document.getElementById("ansPdfZoomIn").addEventListener("click", function (e) {
+    e.stopPropagation();
+    setAnsZoom(ansState.zoom + ansState.STEP);
+  });
+  document.getElementById("ansPdfZoomOut").addEventListener("click", function (e) {
+    e.stopPropagation();
+    setAnsZoom(ansState.zoom - ansState.STEP);
+  });
+  /* 点百分比回到「适配栏宽」 */
+  ansZoomValueEl.style.cursor = "pointer";
+  ansZoomValueEl.addEventListener("click", function (e) {
+    e.stopPropagation();
+    ansState.fit = true;
+    var z = fitZoom(ansScroll, ansState.naturalW);
+    if (z !== ansState.zoom) setAnsZoom(z, true);
+  });
+
+  ansScroll.addEventListener(
+    "scroll",
+    function () {
+      updateAnsCurrentPage();
+      hideDict();
+    },
+    { passive: true }
+  );
+
+  // 解析右栏同样支持点词查义 / 悬停高亮
+  ansPagesEl.addEventListener("mousemove", onHoverMove, { passive: true });
+  ansPagesEl.addEventListener("mouseleave", hideHover);
+  ansPagesEl.addEventListener("click", function (e) {
+    if (state.tool !== "pointer") return;
+    var hitLayer = e.target && e.target.closest ? e.target.closest(".text-layer") : null;
+    if (!hitLayer) {
+      hideDict();
+      return;
+    }
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed && sel.toString().trim()) {
+      hideDict();
+      return;
+    }
+    var found = wordAt(e.clientX, e.clientY);
+    if (!found) {
+      hideDict();
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    if (dictLoaded) {
+      showDict(found.word, found.rect, e.clientX, e.clientY);
+      return;
+    }
+    showDictLoading(found.word, found.rect, e.clientX, e.clientY);
+    loadDict().then(function (ok) {
+      if (!ok) {
+        toast("词典资源缺失，无法查询");
+        hideDict();
+        return;
+      }
+      showDict(found.word, found.rect, e.clientX, e.clientY);
+    });
+  });
+
+  /* 窗口尺寸变化：重排后按新栏宽重算缩放（fit 模式下），并恢复上次的解析栏宽度 */
+  var layoutTimer = null;
+  window.addEventListener("resize", function () {
+    placeAudioBar();
+    if (ansDrawer) applyAnsWidth(ansDrawer.getBoundingClientRect().width, false);
+    clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(function () {
+      var saved = 0;
+      try {
+        saved = Number(localStorage.getItem(ANS_W_KEY));
+      } catch (e) {}
+      if (saved > 0 && document.body.classList.contains("ans-pdf-open")) {
+        applyAnsWidthPx(saved, false);
+      } else if (saved > 0) {
+        readerBody.style.setProperty("--ans-w", saved + "px");
+      }
+      refitBoth();
+    }, 160);
+  });
+
+  /* 听力原文：独立按钮，展开旧抽屉但只显示原文，不带文字答案 */
+  document.getElementById("bScript").addEventListener("click", function (e) {
+    e.stopPropagation();
+    if (document.body.classList.contains("ans-pdf-open")) closeAnsPane(true);
+    ensureListening(function () {
+      if (!scriptOf(paper.slug)) {
+        toast("该套暂无听力原文");
+        return;
+      }
+      if (ansDrawer && ansDrawer.classList.contains("open")) {
+        toggleAnswers(false);
+        return;
+      }
+      openDrawer({ parts: [], writing: "", translation: "", transcriptOnly: true });
+    });
+  });
+
+  /* 「答案解析」按钮路由：
+     有解析 PDF（2022-06 起 30 套）→ 开右栏 PDF 面板；
+     没有的卷（2026-06 三套）→ 旧文字答案抽屉。 */
   document.getElementById("bAnswer").addEventListener("click", function (e) {
     e.stopPropagation();
-    toggleAnswers();
+    probeAnsPdf().then(function (has) {
+      if (has) toggleAnsPane();
+      else toggleAnswers();
+    });
   });
 
   /* 面板只在「手动」操作时收起：点右上角关闭按钮、再点一次工具栏的「答案」按钮、
      或按 Esc。以前这里还有一条「点面板外任意处就关」的全局 click 监听，
      结果查答案时顺手点一下正文或翻个页，面板就没了，已删除。 */
   document.addEventListener("keydown", function (e) {
-    if (e.key === "Escape" && ansDrawer && ansDrawer.classList.contains("open")) toggleAnswers(false);
-  });
-
-  window.addEventListener("resize", function () {
-    placeAudioBar();
-    if (!ansDrawer) return;
-    applyAnsWidth(ansDrawer.getBoundingClientRect().width, false);
+    if (e.key !== "Escape") return;
+    if (document.body.classList.contains("ans-pdf-open")) closeAnsPane();
+    else if (ansDrawer && ansDrawer.classList.contains("open")) toggleAnswers(false);
   });
 
   /* ------------------------------------------------------------- 初始化 */

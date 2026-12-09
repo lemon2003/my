@@ -1,0 +1,13 @@
+{
+  "_comment": "人工校订表：用户对照纸质真题指出 build_answers.py 对齐错误的题目，构建 answers.js 时会强制覆盖对应字母。key 为 slug，二级 key 为 section（listening/cloze/matching/passage）。",
+  "2022-12-cet6-1": {
+    "listening": {
+      "7": "D",
+      "8": "B",
+      "9": "B",
+      "15": "A",
+      "17": "A"
+    },
+    "_note": "2026-12-06 用户人工校订：听力 7/8/9/15/17 原为 B/C/A/D/B"
+  }
+}

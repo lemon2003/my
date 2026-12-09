@@ -1266,7 +1266,7 @@ img {
 }
 
 .page-nav {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: 1.25rem;
   z-index: 50;
@@ -1677,6 +1677,193 @@ img {
 .ans-note a {
   color: inherit;
   text-decoration: underline;
+}
+
+/* ------------------------------------------- 双栏：左试卷 / 右解析 ----
+   两栏是 .reader-body 里的兄弟节点，真正的 flex 分栏（不再是右栏浮层 +
+   左栏让 margin 的模拟），收起解析时左栏自动占满整个视口。
+   宽度用 --ans-w 控制：默认 50%，拖动分隔条后变成固定像素并存到本地。 */
+
+.reader-body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+
+.pdf-col {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* 两栏上方都压着悬浮工具栏，正文从这里往下开始。
+   这个值和解析栏的高度链对齐（bar 顶 3.2rem + bar 高约 2.6rem ≈ 5.75rem），
+   两栏第一页的顶端才会落在同一条线上。 */
+.reader-body .reader-scroll {
+  padding: 5.75rem 0 4rem;
+}
+
+.pane-splitter {
+  flex: 0 0 7px;
+  align-self: stretch;
+  position: relative;
+  cursor: col-resize;
+  background-color: hsl(var(--background));
+  border-left: 1px solid hsl(var(--border));
+  border-right: 1px solid hsl(var(--border));
+  transition: background-color 0.15s ease;
+  touch-action: none;
+}
+
+/* 中间一条细线，拖动区比看起来宽，好抓 */
+.pane-splitter::after {
+  content: "";
+  position: absolute;
+  inset: 0 2px;
+  border-radius: 999px;
+  background-color: transparent;
+  transition: background-color 0.15s ease;
+}
+
+.pane-splitter:hover::after,
+body.pane-resizing .pane-splitter::after {
+  background-color: hsl(var(--primary) / 0.45);
+}
+
+body.pane-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+/* 解析栏收起时，分隔条一并隐藏 */
+body:not(.ans-pdf-open) .ans-pdf-pane,
+body:not(.ans-pdf-open) .pane-splitter {
+  display: none;
+}
+
+.ans-pdf-pane {
+  position: relative;
+  flex: 0 0 var(--ans-w, 50%);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background-color: hsl(var(--background));
+  z-index: 1;
+}
+
+.ans-pdf-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  /* 与左栏正文起点对齐：上方给悬浮工具栏让出位置 */
+  margin-top: 3.2rem;
+  padding: 0.3rem 0.6rem 0.3rem 0.9rem;
+  border-bottom: 1px solid hsl(var(--border));
+  flex: none;
+}
+
+.ans-pdf-title {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: hsl(var(--foreground));
+}
+
+.ans-pdf-page {
+  font-size: 0.6875rem;
+  color: hsl(var(--muted-foreground));
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ans-pdf-zoom {
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  margin-left: auto;
+}
+
+.ans-pdf-zoom .ghost-btn {
+  width: 1.9rem;
+  height: 1.9rem;
+  justify-content: center;
+}
+
+.ans-pdf-pane .reader-scroll {
+  flex: 1;
+  /* 上内边距很小：解析栏自己的 bar 已经占掉了工具栏以下的位置，
+     这里只留几像素，让解析第一页和试卷第一页落在同一条线上 */
+  padding: 0.25rem 0.9rem 3rem;
+}
+
+/* 窄屏放不下两栏：解析改成覆盖整个阅读区，试卷栏留在下面 */
+@media (max-width: 860px) {
+  .ans-pdf-pane {
+    position: absolute;
+    inset: 0;
+    flex: 1 1 auto;
+    z-index: 26;
+    box-shadow: -16px 0 48px -22px rgb(0 0 0 / 0.35);
+  }
+  .pane-splitter {
+    display: none !important;
+  }
+  /* 覆盖模式下解析栏从视口顶开始，bar 仍要让开悬浮工具栏 */
+  .ans-pdf-bar {
+    margin-top: 3.2rem;
+  }
+}
+
+/* --------------------------------------------------- 答案修改模式 */
+
+.ans-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+}
+
+.ans-edit-btn.is-active {
+  color: hsl(32 90% 52%);
+  border-color: hsl(32 90% 52% / 0.55);
+  background-color: hsl(32 90% 52% / 0.1);
+}
+
+/* 被人工改过的答案：橙色字母 + 虚线边框，普通浏览模式下也能一眼认出 */
+.ans-cell.is-modified {
+  border-style: dashed;
+  border-color: hsl(32 90% 52% / 0.7);
+}
+
+.ans-cell.is-modified b {
+  color: hsl(32 90% 52%);
+}
+
+/* 修改模式下答案格可点击，悬停给橙色提示 */
+.ans-drawer.editing .ans-cell {
+  cursor: pointer;
+}
+
+.ans-drawer.editing .ans-cell:hover {
+  border-color: hsl(32 90% 52%);
+  background-color: hsl(32 90% 52% / 0.08);
+}
+
+.ans-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px dashed hsl(32 90% 52% / 0.7);
+  border-radius: 0.5rem;
+  background-color: hsl(32 90% 52% / 0.08);
+  font-size: 0.6875rem;
+  line-height: 1.6;
+  color: hsl(var(--muted-foreground));
 }
 
 /* --------------------------------------------------- 抽屉宽度拖拽手柄 */
